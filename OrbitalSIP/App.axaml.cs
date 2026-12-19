@@ -76,9 +76,16 @@ namespace OrbitalSIP
         {
             var link = PhoneLink;
             if (link is null) return;
-            try { Task.Run(() => link.StopAsync(PhoneLinkConstants.CloseLoggedOut)).Wait(PhoneLinkTimings.Default.StopBudget + TimeSpan.FromMilliseconds(200)); }
+            // One stop for the whole exit, however many paths (button, tray, ProcessExit) reach here: they all wait for the same task.
+            Task stop;
+            lock (PhoneLinkGate) stop = _exitStop ??= Task.Run(() => link.StopAsync(PhoneLinkConstants.CloseLoggedOut));
+            try { stop.Wait(ExitBudget); }
             catch (Exception ex) { AppLogger.Log("PhoneLink", $"stop on exit failed ({ex.GetType().Name})"); }
         }
+
+        private static Task? _exitStop;
+        /// <summary>The service's own stop deadline plus a little: a stop that overran has already aborted its sockets.</summary>
+        private static readonly TimeSpan ExitBudget = PhoneLinkTimings.Default.StopBudget + TimeSpan.FromMilliseconds(200);
 
         public override void Initialize()
         {
@@ -93,7 +100,13 @@ namespace OrbitalSIP
             BackendHttp.WarnIfInsecure(startupSettings.BackendUrl);
 
             BackendAuth.SessionReady += () => StartPhoneLink();
-            BackendAuth.SessionExpired += () => _ = Task.Run(() => PhoneLink?.StopAsync(PhoneLinkConstants.CloseLoggedOut));
+            // Session ended: the CRM link goes (tabs, listener), the SIP registration does NOT (it is withdrawn only on exit or
+            // an explicit sign-out, exactly as before the link existed). The task is observed: it cannot take the app down mid-call.
+            BackendAuth.SessionExpired += () => _ = Task.Run(async () =>
+            {
+                try { if (PhoneLink is { } l) await l.StopAsync(PhoneLinkConstants.CloseLoggedOut, PhoneLinkStopMode.SessionEnded).ConfigureAwait(false); }
+                catch (Exception ex) { AppLogger.Log("PhoneLink", $"stop on session end failed ({ex.GetType().Name})"); }
+            });
             SipService.CallStateChanged += _ => PhoneLink?.NotifyChanged();
             SipService.RegistrationStatusChanged += _ => PhoneLink?.NotifyChanged();
             SipService.MuteChanged += () => PhoneLink?.NotifyChanged();
@@ -130,19 +143,27 @@ namespace OrbitalSIP
                     // Also stopped by MainWindow.ShutdownApp, but that is the in-app exit
                     // button only: the tray menu's Exit calls desktop.Shutdown() directly,
                     // and this handler is the one path both of them go through.
+                    // ONE deadline for the whole exit (link, disposals, log): past it the process goes anyway.
+                    var exitStarted = Environment.TickCount64;
+                    TimeSpan Left() => TimeSpan.FromMilliseconds(Math.Max(0, 3000 - (Environment.TickCount64 - exitStarted)));
                     StopPhoneLinkOnExit();
-                    App.NavBadges.Dispose();
-                    App.Updater.Dispose();
-                    App.GlobalHotkeys.Stop();
-                    SoundService.Dispose();
-                    SipService.Dispose();
-                    ScriptService.Dispose();
-                    LeadService.Dispose();
-                    TaskService.Dispose();
-                    CallInfoService.Dispose();
-                    FlowsService.Dispose();
-                    SmsService.Dispose();
-                    AppLogger.Shutdown();   // last, so everything above still gets logged
+                    static void Safe(Action a) { try { a(); } catch (Exception ex) { AppLogger.Log("Exit", $"dispose failed ({ex.GetType().Name})"); } }
+                    Safe(App.NavBadges.Dispose);
+                    Safe(App.Updater.Dispose);
+                    Safe(App.GlobalHotkeys.Stop);                 // the keyboard hook is removed on the thread that installed it
+                    var rest = Task.Run(() =>
+                    {
+                        Safe(SoundService.Dispose);
+                        Safe(SipService.Dispose);
+                        Safe(ScriptService.Dispose);
+                        Safe(LeadService.Dispose);
+                        Safe(TaskService.Dispose);
+                        Safe(CallInfoService.Dispose);
+                        Safe(FlowsService.Dispose);
+                        Safe(SmsService.Dispose);
+                    });
+                    if (!rest.Wait(Left())) AppLogger.Log("Exit", "disposals did not finish within the exit deadline");
+                    AppLogger.Shutdown(TimeSpan.FromMilliseconds(Math.Max(200, Left().TotalMilliseconds)));   // last, so everything above still gets logged
                 };
             }
 

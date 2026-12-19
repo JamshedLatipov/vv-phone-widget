@@ -2,6 +2,9 @@ using System.Security.Cryptography;
 
 namespace OrbitalSIP.Services.PhoneLink;
 
+/// <summary>Why the link is going down: Exit also withdraws the SIP registration (as the app always did on exit); SessionEnded must not.</summary>
+public enum PhoneLinkStopMode { Exit, SessionEnded }
+
 public enum PhoneLinkStatus { NotStarted, Disabled, WaitingForCrm, NoOrigin, NoFreePort, Running }
 
 /// <param name="UniqueIdDelays">Waits before each lookup of the call's Asterisk key (0, 2, 5, 10 s): at most five attempts per call, the fifth only on the move to Active.</param>
@@ -42,6 +45,8 @@ public sealed class PhoneLinkService : IAsyncDisposable
     private readonly PhoneLinkCommandExecutor _executor;
 
     private CancellationTokenSource? _runCts;
+    private Task _loop = Task.CompletedTask;
+    private readonly object _serverGate = new();    // _server is created and read here: a run that was cancelled can never leave a listener behind
     private PhoneLinkServer? _server;
     private string? _linkId;
     private bool _stopDone;
@@ -98,7 +103,7 @@ public sealed class PhoneLinkService : IAsyncDisposable
                 var cts = new CancellationTokenSource();
                 _runCts = cts; _linkId = linkId;
                 SetStatus(PhoneLinkStatus.WaitingForCrm);
-                _ = Task.Run(() => RunLoopAsync(linkId, cts.Token));
+                _loop = Task.Run(() => RunLoopAsync(linkId, cts.Token));
             }
             finally { _lifecycle.Release(); }
         }
@@ -122,10 +127,14 @@ public sealed class PhoneLinkService : IAsyncDisposable
                         case ConfigStatus.Ok:
                             _origins = cfg.Origins.ToArray();
                             nextConfig = DateTime.UtcNow + _t.ConfigEvery;
+                            if (_origins.Length == 0) goto case ConfigStatus.NoOrigin;
+                            if (_server is { } live) await live.CloseSessionsNotIn(_origins, PhoneLinkConstants.CloseNormal).ConfigureAwait(false);   // an origin that left the list loses its tabs
                             break;
                         case ConfigStatus.NoOrigin:
                             _origins = Array.Empty<string>();
                             nextConfig = DateTime.UtcNow + _t.RegisterEvery;
+                            nextRegister = DateTime.MinValue;
+                            await CloseListenerAsync(linkId).ConfigureAwait(false);          // nobody may connect while the CRM allows no origin
                             SetStatus(PhoneLinkStatus.NoOrigin);
                             await Task.Delay(_t.RegisterEvery, ct).ConfigureAwait(false);
                             continue;
@@ -145,15 +154,16 @@ public sealed class PhoneLinkService : IAsyncDisposable
 
                 if (DateTime.UtcNow >= nextRegister)
                 {
-                    if (_server is null && !StartServer(linkId))
+                    if (_server is null && !StartServer(linkId, ct))
                     {
+                        if (ct.IsCancellationRequested) return;
                         SetStatus(PhoneLinkStatus.NoFreePort);
                         await Task.Delay(_t.NoPortRetry, ct).ConfigureAwait(false);
                         continue;
                     }
-                    SetStatus(PhoneLinkStatus.Running);
-
                     var outcome = await _registrar.RegisterAsync(_server!.Port!.Value, linkId, _appVersion, ct).ConfigureAwait(false);
+                    // Running only once the CRM has the registration: until then the tab cannot find this app
+                    SetStatus(outcome == RegisterOutcome.Ok ? PhoneLinkStatus.Running : PhoneLinkStatus.WaitingForCrm);
                     nextRegister = DateTime.UtcNow + outcome switch
                     {
                         RegisterOutcome.NotSupported => _t.NotSupportedBackoff,
@@ -175,7 +185,26 @@ public sealed class PhoneLinkService : IAsyncDisposable
         }
     }
 
-    private bool StartServer(string linkId)
+    private async Task CloseListenerAsync(string linkId)
+    {
+        PhoneLinkServer? server;
+        lock (_serverGate) { server = _server; _server = null; }
+        if (server is null) return;
+        await StepAsync("close tabs", () => server.CloseSessionsAsync(PhoneLinkConstants.CloseNormal), TimeSpan.FromSeconds(1)).ConfigureAwait(false);
+        await StepAsync("delete registration", () => _registrar.UnregisterAsync(linkId, TimeSpan.FromSeconds(1)), TimeSpan.FromSeconds(1)).ConfigureAwait(false);
+        await StepAsync("stop listener", () => server.StopAsync(PhoneLinkConstants.CloseNormal), TimeSpan.FromSeconds(1)).ConfigureAwait(false);
+    }
+
+    private bool StartServer(string linkId, CancellationToken ct)
+    {
+        lock (_serverGate)
+        {
+            if (ct.IsCancellationRequested) return false;          // Stop has already taken its decision about this run
+            return StartServerLocked(linkId);
+        }
+    }
+
+    private bool StartServerLocked(string linkId)
     {
         var options = new PhoneLinkServerOptions(
             linkId, _appVersion, () => _origins, () => _mapper.Peek(_host),
@@ -303,42 +332,73 @@ public sealed class PhoneLinkService : IAsyncDisposable
     /// ① close the tabs with the code -> ② DELETE the registration -> ③ withdraw the SIP registration -> ④ close the listener.
     /// Each step has its own share of the budget; one failing or hanging does not cancel the others. A call in progress is NOT hung up.
     /// </summary>
-    public async Task StopAsync(int closeCode)
+    public Task StopAsync(int closeCode) => StopAsync(closeCode, PhoneLinkStopMode.Exit);
+
+    /// <summary>
+    /// <paramref name="mode"/> SessionEnded: tabs and listener go, the SIP registration stays (the operator is still on the
+    /// phone; SIP is withdrawn only on exit or an explicit sign-out) and no DELETE is tried (the Bearer is gone: the
+    /// CRM's TTL removes the record). Nothing is withdrawn when the link never ran (off, old CRM): the app behaves as before.
+    /// The whole stop shares ONE deadline that starts here, the wait for the life-cycle lock included; at its end whatever
+    /// is still open is aborted.
+    /// </summary>
+    public async Task StopAsync(int closeCode, PhoneLinkStopMode mode)
     {
-        await _lifecycle.WaitAsync().ConfigureAwait(false);
+        var started = Environment.TickCount64;
+        var budget = _t.StopBudget;
+        TimeSpan Left() => TimeSpan.FromMilliseconds(Math.Max(0, budget.TotalMilliseconds - (Environment.TickCount64 - started)));
+        TimeSpan Share(double f) { var own = TimeSpan.FromMilliseconds(budget.TotalMilliseconds * f); var left = Left(); return own < left ? own : left; }
+
+        if (!await _lifecycle.WaitAsync(budget).ConfigureAwait(false))
+        {
+            // somebody else holds the lock past our deadline: do not wait, take the sockets down
+            _log("stop: life cycle busy, aborting");
+            PhoneLinkServer? stuck; lock (_serverGate) stuck = _server;
+            stuck?.Abort();
+            return;
+        }
+        var timedOut = false;
         try
         {
             if (_stopDone) return;
             _stopDone = true;
-            var budget = _t.StopBudget;
-            TimeSpan Share(double f) => TimeSpan.FromMilliseconds(budget.TotalMilliseconds * f);
 
-            var cts = _runCts; var server = _server; var linkId = _linkId;
+            var cts = _runCts; var linkId = _linkId;
             _runCts = null; _linkId = null; _origins = Array.Empty<string>();      // _server stays until the listener is down: Port/TabCount stay readable during the stop
-            cts?.Cancel();
+            cts?.Cancel();                                                       // from here StartServer refuses: the old loop cannot open a listener
+            PhoneLinkServer? server; lock (_serverGate) server = _server;
             lock (_pubGate) { _lookup?.Cts.Cancel(); _lookup = null; }
 
-            if (server is not null) await StepAsync("close tabs", () => server.CloseSessionsAsync(closeCode), Share(1.0 / 3)).ConfigureAwait(false);
-            if (linkId is not null && server is not null) await StepAsync("delete registration", () => _registrar.UnregisterAsync(linkId, Share(0.7 / 3)), Share(0.7 / 3)).ConfigureAwait(false);
-            await StepAsync("sip unregister", () => _unregisterSip(Share(1.0 / 3)), Share(1.0 / 3)).ConfigureAwait(false);
-            if (server is not null) await StepAsync("stop listener", () => server.StopAsync(closeCode), Share(0.3 / 3)).ConfigureAwait(false);
-            _server = null;
+            async Task<bool> Step(string name, Func<Task> run, double f) => await StepAsync(name, run, Share(f)).ConfigureAwait(false);
+
+            if (server is not null) timedOut |= !await Step("close tabs", () => server.CloseSessionsAsync(closeCode), 1.0 / 3).ConfigureAwait(false);
+            if (mode == PhoneLinkStopMode.Exit && linkId is not null && server is not null)
+                timedOut |= !await Step("delete registration", () => _registrar.UnregisterAsync(linkId, Share(0.7 / 3)), 0.7 / 3).ConfigureAwait(false);
+            if (mode == PhoneLinkStopMode.Exit && server is not null)
+                timedOut |= !await Step("sip unregister", () => _unregisterSip(Share(1.0 / 3)), 1.0 / 3).ConfigureAwait(false);
+            if (server is not null) timedOut |= !await Step("stop listener", () => server.StopAsync(closeCode), 0.3 / 3).ConfigureAwait(false);
+            if (timedOut || Left() == TimeSpan.Zero) server?.Abort();            // the budget is spent: sockets go down now
+            lock (_serverGate) _server = null;
+            // the loop has been told to stop; it is given what is left of the deadline to leave, not more
+            var loop = _loop;
+            await Task.WhenAny(loop, Task.Delay(Left())).ConfigureAwait(false);
             cts?.Dispose();
             SetStatus(PhoneLinkStatus.NotStarted);
         }
         finally { _lifecycle.Release(); }
     }
 
-    private async Task StepAsync(string name, Func<Task> run, TimeSpan limit)
+    /// <summary>False when the step did not finish in time or failed.</summary>
+    private async Task<bool> StepAsync(string name, Func<Task> run, TimeSpan limit)
     {
         try
         {
             var step = Task.Run(run);                       // a synchronous throw or a long synchronous prologue cannot hold the other steps
             var winner = await Task.WhenAny(step, Task.Delay(limit)).ConfigureAwait(false);
-            if (winner != step) { _log($"stop step '{name}' timed out"); _ = step.ContinueWith(t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted); return; }
+            if (winner != step) { _log($"stop step '{name}' timed out"); _ = step.ContinueWith(t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted); return false; }
             await step.ConfigureAwait(false);
+            return true;
         }
-        catch (Exception ex) { _log($"stop step '{name}' failed ({ex.GetType().Name})"); }
+        catch (Exception ex) { _log($"stop step '{name}' failed ({ex.GetType().Name})"); return false; }
     }
 
     public async ValueTask DisposeAsync() => await StopAsync(PhoneLinkConstants.CloseNormal).ConfigureAwait(false);

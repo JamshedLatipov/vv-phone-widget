@@ -356,6 +356,105 @@ public class PhoneLinkServiceTests
 
 #pragma warning restore xUnit1031
 
+    // ── review fixes ──────────────────────────────────────────────────────
+    [Fact]
+    public async Task Session_end_closes_tabs_and_listener_but_neither_withdraws_SIP_nor_tries_a_DELETE_without_a_Bearer()
+    {
+        var r = Rig.Make();
+        await r.RunningAsync();
+        using var tab = await r.TabAsync();
+
+        await r.Service.StopAsync(4001, PhoneLinkStopMode.SessionEnded);
+
+        Assert.Equal(4001, await Harness.WaitCloseAsync(tab));
+        Assert.Empty(r.SipJournal);                       // the operator is still registered on the PBX
+        Assert.Equal(0, r.Crm.Deletes);                   // the CRM's TTL removes the record
+        Assert.False(Rig.PortOpen(r.KnownPort));
+    }
+
+    [Fact]
+    public async Task With_the_link_off_or_an_old_CRM_a_stop_changes_nothing_about_SIP()
+    {
+        var off = Rig.Make(start: false);
+        off.Enabled = false;
+        off.Service.Start();
+        await Until(() => off.Service.Status == PhoneLinkStatus.Disabled);
+        await off.Service.StopAsync(4001);
+        Assert.Empty(off.SipJournal);
+
+        var old = Rig.Make(start: false);
+        old.Crm.Config = _ => Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
+        old.Service.Start();
+        await Until(() => old.Crm.Configs >= 1);
+        await old.Service.StopAsync(4001);
+        await old.Service.StopAsync(4001, PhoneLinkStopMode.SessionEnded);
+        Assert.Empty(old.SipJournal);
+        Assert.Equal(0, old.Crm.Registers);
+    }
+
+    [Fact]
+    public async Task A_stop_that_lands_while_the_loop_waits_for_the_config_leaves_no_listener_behind()
+    {
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var p = Harness.FreePort();
+        var r = Rig.Make(ports: new PortRange(p, p), start: false);
+        r.Crm.Config = async _ => { await gate.Task; return Json(HttpStatusCode.OK, "{\"webOrigins\":[\"https://crm.test\"]}"); };
+        r.Service.Start();
+        await Until(() => r.Crm.Configs >= 1);                     // the loop is parked inside the config request
+
+        var stop = r.Service.StopAsync(4001, PhoneLinkStopMode.SessionEnded);
+        gate.SetResult();                                          // the old loop now gets its answer: it must not open a listener
+        await stop;
+        await Task.Delay(300);
+
+        Assert.False(Rig.PortOpen(p));
+        Assert.Null(r.Service.Port);
+        Assert.Equal(0, r.Crm.Registers);
+    }
+
+    [Fact]
+    public async Task An_origin_that_leaves_the_list_loses_its_tabs()
+    {
+        var r = Rig.Make();
+        await r.RunningAsync();
+        using var tab = await r.TabAsync();
+
+        r.Crm.Origins = new[] { "https://other.test" };            // the next config refresh (400 ms in the test timings) sees it
+
+        Assert.NotNull(await Harness.WaitCloseAsync(tab, 5000));
+        await r.DisposeAsync();
+    }
+
+    [Fact]
+    public async Task An_empty_origin_list_closes_the_listener_and_the_tabs()
+    {
+        var r = Rig.Make();
+        await r.RunningAsync();
+        using var tab = await r.TabAsync();
+
+        r.Crm.Origins = Array.Empty<string>();
+
+        Assert.NotNull(await Harness.WaitCloseAsync(tab, 5000));
+        await Until(() => r.Service.Status == PhoneLinkStatus.NoOrigin);
+        await Until(() => !Rig.PortOpen(r.KnownPort));
+        await r.DisposeAsync();
+    }
+
+    [Fact]
+    public async Task Running_is_reported_only_after_the_CRM_accepted_the_registration()
+    {
+        var r = Rig.Make(start: false);
+        r.Crm.Register = _ => Task.FromResult(new HttpResponseMessage(HttpStatusCode.ServiceUnavailable));
+        r.Service.Start();
+        await Until(() => r.Crm.Registers >= 1);
+        await Task.Delay(100);
+        Assert.NotEqual(PhoneLinkStatus.Running, r.Service.Status);
+
+        r.Crm.Register = null;
+        await Until(() => r.Service.Status == PhoneLinkStatus.Running);
+        await r.DisposeAsync();
+    }
+
     // 6b
     [Fact]
     public async Task Start_during_a_stop_is_not_lost_and_two_starts_make_one_run()
@@ -514,8 +613,11 @@ public class PhoneLinkServiceTests
     // task 8.1 pieces
     [Theory]
     [InlineData("47810-47829", 47810, 47829)]
-    [InlineData("50000-50010", 50000, 50010)]
-    [InlineData(" 50000 - 50010 ", 50000, 50010)]
+    [InlineData("47812-47820", 47812, 47820)]
+    [InlineData("50000-50010", 47810, 47829)]      // outside the range the CRM and the tab know: ignored
+    [InlineData(" 47812 - 47820 ", 47812, 47820)]
+    [InlineData("47800-47820", 47810, 47829)]
+    [InlineData("47820-47830", 47810, 47829)]
     [InlineData("abc", 47810, 47829)]
     [InlineData("100-200", 47810, 47829)]
     [InlineData("50010-50000", 47810, 47829)]

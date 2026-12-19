@@ -4,7 +4,7 @@ using System.Text;
 namespace OrbitalSIP.Services.PhoneLink;
 
 public enum HandshakeVerdict { Upgrade, Forbidden, NotFound, BadRequest, TooLarge, Timeout }
-public sealed record HandshakeResult(HandshakeVerdict Verdict, string? AcceptKey = null);
+public sealed record HandshakeResult(HandshakeVerdict Verdict, string? AcceptKey = null, string? Origin = null);
 
 public static class PhoneLinkHandshake
 {
@@ -50,7 +50,7 @@ public static class PhoneLinkHandshake
             || !protos.Split(',').Any(p => p.Trim() == PhoneLinkConstants.Subprotocol))
             return new(HandshakeVerdict.BadRequest);
 
-        return new(HandshakeVerdict.Upgrade, Convert.ToBase64String(SHA1.HashData(Encoding.ASCII.GetBytes(key + WsGuid))));
+        return new(HandshakeVerdict.Upgrade, Convert.ToBase64String(SHA1.HashData(Encoding.ASCII.GetBytes(key + WsGuid))), origin);
     }
 
     private static bool IsKey(string key)

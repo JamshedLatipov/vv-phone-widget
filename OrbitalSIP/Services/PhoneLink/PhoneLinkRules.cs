@@ -44,15 +44,24 @@ public static class PhoneLinkRules
         return h == $"127.0.0.1:{port}" || h == $"localhost:{port}";
     }
 
-    /// <summary>"min-max", both 1024-65535 and min &lt;= max; anything else is the default range.</summary>
-    public static PortRange ParsePortRange(string? text)
+    /// <summary>
+    /// "min-max" strictly inside 47810-47829 (the CRM refuses any other port in `register` and the tab does not look
+    /// there), min &lt;= max. Anything else is not a usable range.
+    /// </summary>
+    public static bool TryParsePortRange(string? text, out PortRange range)
     {
-        if (text is null) return PortRange.Default;
+        range = PortRange.Default;
+        if (text is null) return false;
         var parts = text.Trim().Split('-');
         if (parts.Length != 2 || !int.TryParse(parts[0].Trim(), System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var min)
-            || !int.TryParse(parts[1].Trim(), System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var max)) return PortRange.Default;
-        return min is >= 1024 and <= 65535 && max is >= 1024 and <= 65535 && min <= max ? new PortRange(min, max) : PortRange.Default;
+            || !int.TryParse(parts[1].Trim(), System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var max)) return false;
+        if (min < PhoneLinkConstants.PortMin || max > PhoneLinkConstants.PortMax || min > max) return false;
+        range = new PortRange(min, max);
+        return true;
     }
+
+    /// <summary>The configured sub-range, or the default one when the text is not usable.</summary>
+    public static PortRange ParsePortRange(string? text) => TryParsePortRange(text, out var r) ? r : PortRange.Default;
 
     /// <summary>-1/0/1 по числовым частям до первого `+`/`-`; null — версия нечитаема.</summary>
     public static int? CompareVersions(string a, string b)

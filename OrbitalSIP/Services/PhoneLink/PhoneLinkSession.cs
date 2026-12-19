@@ -21,14 +21,18 @@ public sealed class PhoneLinkSession
     private readonly Dictionary<string, AckCode?> _seen = new();
     private readonly Queue<string> _seenOrder = new();
     private Task _writer = Task.CompletedTask;
+    /// <summary>The Origin the tab connected with (compared to the CRM's list whenever it changes).</summary>
+    public string? Origin { get; }
     private bool _authenticated;
     private int _closed;
     /// <summary>Completed by the writer once `auth_ok` has really left (true) or failed to (false): commands are read only after that.</summary>
     private readonly TaskCompletionSource<bool> _authOkSent = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     public PhoneLinkSession(WebSocket ws, PhoneLinkServer server, PhoneLinkServerOptions o,
-        IPhoneLinkTokenVerifier verifier, IPhoneLinkCommandSink sink, Action<string> log)
-    { _ws = ws; _server = server; _o = o; _verifier = verifier; _sink = sink; _log = log; }
+        IPhoneLinkTokenVerifier verifier, IPhoneLinkCommandSink sink, Action<string> log, string? origin = null)
+    { _ws = ws; _server = server; _o = o; _verifier = verifier; _sink = sink; _log = log; Origin = origin; }
+
+    internal void AbortNow() => Abort();
 
     public async Task RunAsync(Action onAuthenticatedOrDone)
     {

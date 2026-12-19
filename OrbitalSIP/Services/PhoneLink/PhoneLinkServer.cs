@@ -149,7 +149,7 @@ public sealed class PhoneLinkServer : IAsyncDisposable
 
             var ws = WebSocket.CreateFromStream(stream, new WebSocketCreationOptions
             { IsServer = true, SubProtocol = PhoneLinkConstants.Subprotocol, KeepAliveInterval = TimeSpan.Zero });
-            var session = new PhoneLinkSession(ws, this, _o, _verifier, _sink, _log);
+            var session = new PhoneLinkSession(ws, this, _o, _verifier, _sink, _log, verdict.Origin);
             await session.RunAsync(() => { lock (_gate) { if (node.List is not null) _pending.Remove(node); } }).ConfigureAwait(false);
         }
         catch (Exception ex)
@@ -196,6 +196,27 @@ public sealed class PhoneLinkServer : IAsyncDisposable
         }
     }
     internal void Remove(PhoneLinkSession s) { lock (_gate) _sessions.Remove(s); }
+
+    /// <summary>Closes the tabs whose Origin is no longer on the list (the CRM changed it); the others stay.</summary>
+    public async Task CloseSessionsNotIn(IReadOnlyCollection<string> allowedOrigins, int closeCode)
+    {
+        PhoneLinkSession[] targets;
+        lock (_gate) targets = _sessions.Where(s => s.Origin is null || !allowedOrigins.Contains(s.Origin, StringComparer.Ordinal)).ToArray();
+        await Task.WhenAll(targets.Select(t => t.CloseAsync(closeCode))).ConfigureAwait(false);
+    }
+
+    /// <summary>The hard stop: nothing is waited for. Used when the time budget of an exit is spent.</summary>
+    public void Abort()
+    {
+        _stopping = true;
+        PhoneLinkSession[] targets; TcpClient[] pending;
+        lock (_gate) { targets = _sessions.ToArray(); pending = _pending.ToArray(); }
+        try { _listener?.Stop(); } catch (Exception) { }
+        foreach (var t in targets) t.AbortNow();
+        foreach (var p in pending) { try { p.Close(); } catch (Exception) { } }
+        try { _cts.Cancel(); } catch (ObjectDisposedException) { }
+        Port = null;
+    }
 
     /// <summary>Предел запросов verify на приложение: скользящая минута.</summary>
     internal bool TryTakeVerifyBudget()
