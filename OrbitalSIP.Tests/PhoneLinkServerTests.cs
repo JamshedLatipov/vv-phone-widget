@@ -206,6 +206,28 @@ public class PhoneLinkServerTests
         Assert.Equal(4002, await Harness.WaitCloseAsync(ws));
     }
 
+    [Theory]
+    [InlineData(null)]
+    [InlineData("short")]
+    [InlineData("has spaces in it 22chars")]
+    public async Task An_Ok_verdict_without_a_proper_confirm_is_not_admitted(string? confirm)
+    {
+        await using var h = Harness.Start();
+        h.Verifier.Result = new VerifyResult(VerifyOutcome.Ok, confirm);
+        using var ws = await h.ConnectAsync();
+        await Harness.RecvFrameAsync<HelloFrame>(ws);
+        await Harness.SendAsync(ws, Harness.AuthJson());
+        var (text, close) = await Harness.RecvAsync(ws);
+        if (text is not null)
+        {
+            Assert.True(PhoneLinkProtocol.TryParseServerFrame(text, out var f));
+            Assert.IsType<AuthFailedFrame>(f);                                   // never auth_ok
+            close = await Harness.WaitCloseAsync(ws);
+        }
+        Assert.Equal(4002, close);
+        Assert.Equal(0, h.Server.TabCount);
+    }
+
     // 4
     [Fact]
     public async Task No_auth_in_time_closes_4003()
