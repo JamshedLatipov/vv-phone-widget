@@ -5,31 +5,35 @@ using System.Text;
 using System.Threading;
 using Avalonia;
 using Avalonia.Controls.ApplicationLifetimes;
+using OrbitalSIP.Services;
 using Sentry;
 
 namespace OrbitalSIP
 {
     internal static class Program
     {
-        private const string PipeName = "OrbitalSIP_TelPipe";
-
         /// <summary>Phone number passed on the command line at launch (tel: link), if any.</summary>
         public static string? InitialDialNumber { get; private set; }
 
         /// <summary>Raised when a tel: link is opened while the app is already running.</summary>
         public static event Action<string>? DialRequested;
 
+        /// <summary>Raised when a second launch asks only to bring the window forward (<c>--open</c>, the proffi-phone: scheme).</summary>
+        public static event Action? OpenRequested;
+
         [STAThread]
         public static void Main(string[] args)
         {
-            var number = ExtractTelNumber(args);
+            // --open / proffi-phone: only brings the window forward: no number is taken from the arguments at all.
+            var plan = TelPipe.PlanStartup(args, ExtractTelNumber);
+            var number = plan.Number;
 
             using var mutex = new Mutex(true, "OrbitalSIP_SingleInstance", out bool createdNew);
             if (!createdNew)
             {
-                // Another instance is already running — forward the number to it and exit.
-                if (!string.IsNullOrEmpty(number))
-                    SendNumberToRunningInstance(number!);
+                // Another instance is already running — forward the number (or OPEN) to it and exit.
+                if (plan.OpenOnly) SendLineToRunningInstance("OPEN");
+                else if (!string.IsNullOrEmpty(number)) SendLineToRunningInstance(number!);
                 return;
             }
 
@@ -107,44 +111,37 @@ namespace OrbitalSIP
         }
 
         /// <summary>Keeps only dial-relevant characters from a raw URI body.</summary>
-        private static string NormalizeNumber(string raw)
-        {
-            try { raw = Uri.UnescapeDataString(raw); } catch { /* leave as-is */ }
-            raw = raw.TrimStart('/');
-            var at = raw.IndexOf('@');
-            if (at >= 0) raw = raw.Substring(0, at); // strip sip:user@host host part
+        private static string NormalizeNumber(string raw) => TelPipe.NormalizeNumber(raw);
 
-            var sb = new StringBuilder();
-            foreach (var c in raw)
-                if (char.IsDigit(c) || c == '+' || c == '*' || c == '#')
-                    sb.Append(c);
-            return sb.ToString();
-        }
-
-        /// <summary>Background pipe server: receives numbers from secondary launches.</summary>
+        /// <summary>Background pipe server: receives numbers and OPEN from secondary launches of the same user.</summary>
         private static void StartPipeServer()
         {
+            var name = TelPipe.CurrentName();
             var t = new Thread(() =>
             {
                 while (true)
                 {
                     try
                     {
-                        using var server = new NamedPipeServerStream(
-                            PipeName, PipeDirection.In, 1,
-                            PipeTransmissionMode.Byte, PipeOptions.None);
+                        using var server = TelPipe.TryCreateServer(name);
+                        if (server is null)
+                        {
+                            // Not an endless retry with a fatal report every 500 ms: log once and leave the thread.
+                            Services.AppLogger.Log("TelPipe", "could not create the pipe server; secondary launches will not reach this instance");
+                            return;
+                        }
                         server.WaitForConnection();
                         using var reader = new StreamReader(server, Encoding.UTF8);
-                        var num = reader.ReadLine();
+                        var line = reader.ReadLine();
 
-                        // Normalised the same way the command-line path is, which this one
-                        // skipped. Whatever arrives here goes on to StartOutgoingCall, and
-                        // SipService treats a destination containing '@' as a complete SIP
-                        // URI — so an un-normalised line was an INVITE to an arbitrary host
-                        // rather than a call placed through the configured PBX.
-                        var dialable = string.IsNullOrWhiteSpace(num) ? null : NormalizeNumber(num!);
-                        if (!string.IsNullOrEmpty(dialable))
-                            DialRequested?.Invoke(dialable!);
+                        // Normalised the same way the command-line path is. Whatever arrives here goes on to
+                        // StartOutgoingCall, and SipService treats a destination containing '@' as a complete
+                        // SIP URI — so an un-normalised line was an INVITE to an arbitrary host.
+                        switch (TelPipe.ParseLine(line, NormalizeNumber))
+                        {
+                            case Dial d: DialRequested?.Invoke(d.Number); break;
+                            case OpenWindow: OpenRequested?.Invoke(); break;
+                        }
                     }
                     catch (Exception ex)
                     {
@@ -157,15 +154,15 @@ namespace OrbitalSIP
             t.Start();
         }
 
-        /// <summary>Sends the dialed number to the already-running instance.</summary>
-        private static void SendNumberToRunningInstance(string number)
+        /// <summary>Sends a line (a dialled number or OPEN) to the already-running instance of this user.</summary>
+        private static void SendLineToRunningInstance(string line)
         {
             try
             {
-                using var client = new NamedPipeClientStream(".", PipeName, PipeDirection.Out);
+                using var client = TelPipe.CreateClient(TelPipe.CurrentName());
                 client.Connect(2000);
                 using var writer = new StreamWriter(client, Encoding.UTF8) { AutoFlush = true };
-                writer.WriteLine(number);
+                writer.WriteLine(line);
             }
             catch { /* running instance not ready — nothing we can do */ }
         }

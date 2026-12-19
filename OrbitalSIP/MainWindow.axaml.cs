@@ -172,6 +172,8 @@ namespace OrbitalSIP
 
             // Handle tel:/callto:/sip: links opened while the app is already running.
             Program.DialRequested += OnProtocolDialRequested;
+            // OPEN from a second launch (--open, the proffi-phone: scheme): just bring the window forward.
+            Program.OpenRequested += OnOpenRequested;
 
             // What the CRM link may do on the UI side. A dial never raises the window over the operator's work.
             App.PhoneLinkUi = new Services.PhoneLink.PhoneLinkUi(
@@ -193,6 +195,13 @@ namespace OrbitalSIP
             if (!string.IsNullOrEmpty(Program.InitialDialNumber))
                 Dispatcher.UIThread.Post(() => HandleProtocolDial(Program.InitialDialNumber!));
         }
+
+        private void OnOpenRequested() => Dispatcher.UIThread.Post(() =>
+        {
+            if (!IsVisible) Show();
+            if (WindowState == WindowState.Minimized) WindowState = WindowState.Normal;
+            Activate();
+        });
 
         private void OnProtocolDialRequested(string number) =>
             Dispatcher.UIThread.Post(() => HandleProtocolDial(number));
@@ -223,6 +232,7 @@ namespace OrbitalSIP
         {
             App.PhoneLinkUi = null;
             Program.DialRequested -= OnProtocolDialRequested;
+            Program.OpenRequested -= OnOpenRequested;
             HttpErrorNotifier.ErrorOccurred -= OnHttpErrorOccurred;
             BackendAuth.SessionExpired -= OnSessionExpired;
             _httpErrorHideTimer.Stop();
