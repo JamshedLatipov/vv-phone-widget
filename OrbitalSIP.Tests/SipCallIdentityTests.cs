@@ -12,7 +12,7 @@ public class SipCallIdentityTests
         public ManualResetEventSlim ResumeEntered = new(false);
         public ManualResetEventSlim ResumeMayFinish = new(true);
         public void Pause() => Recording = false;
-        public void Resume() { ResumeEntered.Set(); ResumeMayFinish.Wait(5000); Recording = true; }
+        public void Resume() { ResumeEntered.Set(); ResumeMayFinish.Wait(30000); Recording = true; }
     }
 
     [Fact]
@@ -124,6 +124,29 @@ public class SipCallIdentityTests
             Assert.Equal(1, raised);                                      // views repaint from the real state
         }
         finally { sip.Dispose(); }
+    }
+
+    [Fact]
+    public async Task A_microphone_driver_that_never_returns_does_not_keep_the_call_from_ending()
+    {
+        var sip = new SipService();
+        var capture = new FakeCapture();
+        try
+        {
+            sip.AttachCaptureForTest(capture);
+            sip.SetMuted(true);
+            capture.ResumeMayFinish.Reset();                              // Resume now hangs
+            var stuck = Task.Run(() => sip.SetMuted(false));
+            Assert.True(capture.ResumeEntered.Wait(5000));
+
+            var cleanup = Task.Run(sip.CleanupMedia);                     // what OnCallEnded does on the way to Idle
+            await cleanup.WaitAsync(TimeSpan.FromSeconds(5));             // not forever: bounded wait, then on without the gate
+
+            Assert.False(sip.IsMuted);
+            capture.ResumeMayFinish.Set();
+            await stuck.WaitAsync(TimeSpan.FromSeconds(5));
+        }
+        finally { capture.ResumeMayFinish.Set(); sip.Dispose(); }
     }
 
     private sealed class ThrowingCapture : SipService.ICaptureControl

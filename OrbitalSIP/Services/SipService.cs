@@ -1249,12 +1249,17 @@ namespace OrbitalSIP.Services
         /// outside the lock — CloseAudio drives NAudio device teardown, which is slow and
         /// can throw, and neither belongs under a lock the SIP callbacks contend on.
         /// </summary>
-        private void CleanupMedia()
+        internal void CleanupMedia()
         {
             GainAudioEndPoint? endPoint;
             VoIPMediaSession?  session;
             bool wasMuted;
-            lock (_audioGate)
+            // A driver whose Pause/Resume never returns holds _audioGate for good; the call must still reach Idle. After a
+            // bounded wait the cleanup goes on without the gate (the stuck caller only touches the endpoint it already took).
+            var gateTaken = Monitor.TryEnter(_audioGate, 500);
+            if (!gateTaken) Log("Audio gate busy for 500 ms (a device call is stuck): cleaning up without it.");
+            try
+            {
             lock (_lock)
             {
                 wasMuted       = IsMuted;
@@ -1272,6 +1277,8 @@ namespace OrbitalSIP.Services
                 IsMuted        = false;
                 IsOnHold       = false;
             }
+            }
+            finally { if (gateTaken) Monitor.Exit(_audioGate); }
 
             ActiveCallStartedAt = null;
             ActiveCallDirection = ActiveCallDirectionKind.None;
