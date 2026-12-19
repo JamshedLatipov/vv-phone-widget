@@ -17,4 +17,8 @@
     <ProjectReference Include="..\OrbitalSIP\OrbitalSIP.csproj" />
   </ItemGroup>
 
+  <ItemGroup>
+    <None Include="Fixtures\phone-link-v1.json" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
 </Project>
