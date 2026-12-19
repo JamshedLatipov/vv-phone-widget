@@ -33,7 +33,9 @@ public sealed class FakePhoneLinkHost : IPhoneLinkHost
     public bool DialResult = true;
     public Exception? TransferThrows;
 
-    private bool Current(string callId) => _call is not null && _call.CallId == callId;
+    /// <summary>A host that does NOT check the id (the executor must not rely on it): shows the executor's own guard.</summary>
+    public bool HostTrustsCallId;
+    private bool Current(string callId) => HostTrustsCallId || (_call is not null && _call.CallId == callId);
 
     public HostOp Hangup(string callId) { if (!Current(callId)) return HostOp.NoActiveCall; Hangups++; LastCallId = callId; return HostOp.Ok; }
     public HostOp SetHold(string callId, bool on) { if (!Current(callId)) return HostOp.NoActiveCall; Holds++; LastHold = on; LastCallId = callId; return HostOp.Ok; }

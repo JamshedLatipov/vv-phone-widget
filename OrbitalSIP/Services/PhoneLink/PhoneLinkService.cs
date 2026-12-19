@@ -44,6 +44,8 @@ public sealed class PhoneLinkService : IAsyncDisposable
     private readonly PhoneLinkStateMapper _mapper = new();
     private readonly PhoneLinkCommandExecutor _executor;
 
+    /// <summary>Test seam: a wait point between "the config is in" and "open the listener" so a Stop can be landed exactly there.</summary>
+    internal Action? TestBeforeStartServer;
     private CancellationTokenSource? _runCts;
     private Task _loop = Task.CompletedTask;
     private readonly object _serverGate = new();    // _server is created and read here: a run that was cancelled can never leave a listener behind
@@ -154,6 +156,7 @@ public sealed class PhoneLinkService : IAsyncDisposable
 
                 if (DateTime.UtcNow >= nextRegister)
                 {
+                    TestBeforeStartServer?.Invoke();
                     if (_server is null && !StartServer(linkId, ct))
                     {
                         if (ct.IsCancellationRequested) return;

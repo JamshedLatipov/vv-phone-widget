@@ -393,18 +393,18 @@ public class PhoneLinkServiceTests
     }
 
     [Fact]
-    public async Task A_stop_that_lands_while_the_loop_waits_for_the_config_leaves_no_listener_behind()
+    public async Task A_stop_that_lands_between_the_config_and_the_listener_leaves_no_listener_behind()
     {
-        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var p = Harness.FreePort();
         var r = Rig.Make(ports: new PortRange(p, p), start: false);
-        r.Crm.Config = async _ => { await gate.Task; return Json(HttpStatusCode.OK, "{\"webOrigins\":[\"https://crm.test\"]}"); };
+        var atPoint = new ManualResetEventSlim(false);
+        var release = new ManualResetEventSlim(false);
+        r.Service.TestBeforeStartServer = () => { atPoint.Set(); release.Wait(5000); };
         r.Service.Start();
-        await Until(() => r.Crm.Configs >= 1);                     // the loop is parked inside the config request
+        Assert.True(await Task.Run(() => atPoint.Wait(5000)));      // the loop has its config and is about to listen
 
-        var stop = r.Service.StopAsync(4001, PhoneLinkStopMode.SessionEnded);
-        gate.SetResult();                                          // the old loop now gets its answer: it must not open a listener
-        await stop;
+        await r.Service.StopAsync(4001, PhoneLinkStopMode.SessionEnded);   // the whole stop happens here
+        release.Set();                                                // the old loop now goes on
         await Task.Delay(300);
 
         Assert.False(Rig.PortOpen(p));

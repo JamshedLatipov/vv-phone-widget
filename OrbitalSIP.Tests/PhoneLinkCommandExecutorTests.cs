@@ -158,6 +158,18 @@ public class PhoneLinkCommandExecutorTests
     }
 
     [Fact]
+    public async Task The_executor_guards_the_id_itself_even_when_the_host_would_not()
+    {
+        var (e, h) = Make(FakePhoneLinkHost.Call(CallState.Active, id: "B"));
+        h.HostTrustsCallId = true;
+        Assert.Equal(AckCode.NoActiveCall, await Run(e, new HangupCommand("1", "A")));
+        Assert.Equal(AckCode.NoActiveCall, await Run(e, new HoldCommand("2", "A", true)));
+        Assert.Equal(AckCode.NoActiveCall, await Run(e, new MuteCommand("3", "A", true)));
+        Assert.Equal(AckCode.NoActiveCall, await Run(e, new TransferCommand("4", "A", "100", TransferTargetKindWire.Extension)));
+        Assert.Equal(0, h.Hangups + h.Holds + h.Mutes + h.Transfers);
+    }
+
+    [Fact]
     public async Task The_call_may_change_between_the_check_and_the_action_the_host_still_refuses()
     {
         // A ends and B starts after the executor looked: the host re-checks the id with the SIP leg and refuses.
