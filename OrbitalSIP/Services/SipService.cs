@@ -47,6 +47,10 @@ namespace OrbitalSIP.Services
         public CallState State => _state;
         public DateTime? ActiveCallStartedAt  { get; private set; }
         public string    ActiveCallerId     { get; private set; } = "";
+        public enum ActiveCallDirectionKind { None, Outbound, Inbound }
+        public ActiveCallDirectionKind ActiveCallDirection { get; private set; }
+        /// <summary>Start of the call attempt (ringback or ringing), unlike <see cref="ActiveCallStartedAt"/>, which is the moment of answer.</summary>
+        public DateTime? ActiveCallRingingAt { get; private set; }
         public SipSettings CurrentSettings => _settings;
 
         // ── Events ────────────────────────────────────────────────────
@@ -56,6 +60,8 @@ namespace OrbitalSIP.Services
         /// <summary>Fired on the SIPSorcery thread — dispatch to UI before touching controls</summary>
         public event Action<string>? IncomingCallReceived;   // arg = caller ID
         public event Action<CallState>? CallStateChanged;
+        /// <summary>Raised when <see cref="IsMuted"/> actually changes (also on the reset at call end); may run on any thread.</summary>
+        public event Action? MuteChanged;
 
         public SipService()
         {
@@ -226,6 +232,8 @@ namespace OrbitalSIP.Services
                 transport      = _transport;
                 _state         = CallState.Ringing;
                 ActiveCallerId = destination;
+                ActiveCallDirection = ActiveCallDirectionKind.Outbound;
+                ActiveCallRingingAt = DateTime.Now;
             }
             AnnounceState(CallState.Ringing);
 
@@ -490,6 +498,8 @@ namespace OrbitalSIP.Services
                         _activeCall = ua;
                         _pendingUas = uas;
                         ActiveCallerId = req.Header.From?.FromURI?.User ?? "Unknown";
+                        ActiveCallDirection = ActiveCallDirectionKind.Inbound;
+                        ActiveCallRingingAt = DateTime.Now;
                     }
                 }
 
@@ -729,8 +739,10 @@ namespace OrbitalSIP.Services
 
         public void SetMuted(bool muted)
         {
+            var changed = IsMuted != muted;
             IsMuted = muted;
             ApplyAudioState();
+            if (changed) MuteChanged?.Invoke();
         }
 
         public bool IsOnHold { get; private set; }
@@ -1164,8 +1176,10 @@ namespace OrbitalSIP.Services
         {
             GainAudioEndPoint? endPoint;
             VoIPMediaSession?  session;
+            bool wasMuted;
             lock (_lock)
             {
+                wasMuted       = IsMuted;
                 endPoint       = _audioEndPoint;
                 session        = _mediaSession;
                 _audioEndPoint = null;
@@ -1181,6 +1195,9 @@ namespace OrbitalSIP.Services
             }
 
             ActiveCallStartedAt = null;
+            ActiveCallDirection = ActiveCallDirectionKind.None;
+            ActiveCallRingingAt = null;
+            if (wasMuted) MuteChanged?.Invoke();
             if (endPoint == null && session == null) return;
 
             Log("Cleaning up media resources.");
@@ -1212,6 +1229,17 @@ namespace OrbitalSIP.Services
         {
             Log($"Call state changed to {s}.");
             CallStateChanged?.Invoke(s);
+        }
+
+        /// <summary>Withdraws the registration on the PBX and gives the REGISTER (Expires: 0) a moment to leave the socket; called on exit before <see cref="Dispose"/>.</summary>
+        public async Task UnregisterAsync(TimeSpan budget)
+        {
+            var reg = _reg;
+            if (reg is null || RegistrationStatus != RegistrationState.Registered) return;
+            Log("Unregistering before exit.");
+            reg.Stop();   // SIPSorcery 10.0.16 sends REGISTER with Expires: 0 (SipUnregisterTests)
+            SetRegistrationStatus(RegistrationState.Unregistered);
+            await Task.Delay(Math.Min((int)budget.TotalMilliseconds, 300)).ConfigureAwait(false);
         }
 
         public void Dispose()

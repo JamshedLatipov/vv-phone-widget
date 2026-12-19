@@ -106,6 +106,14 @@ namespace OrbitalSIP
                 Dispatcher.UIThread.InvokeAsync(() => Dispatch(new UiEvent.IncomingCall()));
             sip.CallStateChanged += state =>
                 Dispatcher.UIThread.InvokeAsync(() => OnCallStateChanged(state));
+            // The microphone can also be switched from a CRM tab (a socket thread), so the call panels
+            // are told from the one source of truth. Marshalled to the UI thread.
+            sip.MuteChanged += () => Dispatcher.UIThread.InvokeAsync(() =>
+            {
+                var muted = App.SipService.IsMuted;
+                if (HostContent<Views.ActiveCallView>() is { } panel) panel.SyncMute(muted);
+                else if (HostContent<Views.ActiveCallWidgetView>() is { } mini) mini.SyncMute(muted);
+            });
 
             this.SystemDecorations = SystemDecorations.None;
             this.PointerPressed   += MainWindow_PointerPressed;

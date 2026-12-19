@@ -119,6 +119,14 @@ namespace OrbitalSIP.Views
             if (hangup != null) hangup.Click += (_, __) => OnHangup?.Invoke(this, EventArgs.Empty);
         }
 
+        /// <summary>Repaints the microphone button when the service state changed behind the panel's back (a CRM tab muted the line). Does NOT raise <see cref="OnMuteToggled"/>: that would loop back into SetMuted.</summary>
+        public void SyncMute(bool muted)
+        {
+            if (MuteSync.Decide(_muted, muted) is not { } next) return;
+            _muted = next;
+            UpdateMuteUI();
+        }
+
         private void ToggleMute()
         {
             _muted = !_muted;
