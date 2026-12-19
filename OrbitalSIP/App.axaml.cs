@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Threading.Tasks;
 using Avalonia;
 using Avalonia.Markup.Xaml;
@@ -71,21 +71,38 @@ namespace OrbitalSIP
             link.Start();
         }
 
-        /// <summary>Stops the link on exit. Not on the UI thread: await continuations would return to a blocked context and the budget would run out doing nothing.</summary>
-        public static void StopPhoneLinkOnExit()
-        {
-            var link = PhoneLink;
-            if (link is null) return;
-            // One stop for the whole exit, however many paths (button, tray, ProcessExit) reach here: they all wait for the same task.
-            Task stop;
-            lock (PhoneLinkGate) stop = _exitStop ??= Task.Run(() => link.StopAsync(PhoneLinkConstants.CloseLoggedOut));
-            try { stop.Wait(ExitBudget); }
-            catch (Exception ex) { AppLogger.Log("PhoneLink", $"stop on exit failed ({ex.GetType().Name})"); }
-        }
+        private static int _exitStarted;
 
-        private static Task? _exitStop;
-        /// <summary>The service's own stop deadline plus a little: a stop that overran has already aborted its sockets.</summary>
-        private static readonly TimeSpan ExitBudget = PhoneLinkTimings.Default.StopBudget + TimeSpan.FromMilliseconds(200);
+        /// <summary>
+        /// The whole exit under ONE 3 s budget (link stop, disposals, log), however many paths reach it (the in-app button,
+        /// the tray, ProcessExit): the first one runs it, the others return. Not on the UI thread's continuations: the link's
+        /// stop does not capture a context, so it works while this thread blocks.
+        /// </summary>
+        public static void RunExitOnce()
+        {
+            if (Interlocked.Exchange(ref _exitStarted, 1) != 0) return;
+            static void Safe(Action a) { try { a(); } catch (Exception ex) { AppLogger.Log("Exit", $"dispose failed ({ex.GetType().Name})"); } }
+            ExitSequence.Run(
+                TimeSpan.FromSeconds(3),
+                () => PhoneLink?.StopAsync(PhoneLinkConstants.CloseLoggedOut) ?? Task.CompletedTask,
+                () => PhoneLink?.AbortNow(),
+                () =>
+                {
+                    Safe(App.NavBadges.Dispose);
+                    Safe(App.Updater.Dispose);
+                    Safe(App.GlobalHotkeys.Stop);
+                    Safe(SoundService.Dispose);
+                    Safe(SipService.Dispose);
+                    Safe(ScriptService.Dispose);
+                    Safe(LeadService.Dispose);
+                    Safe(TaskService.Dispose);
+                    Safe(CallInfoService.Dispose);
+                    Safe(FlowsService.Dispose);
+                    Safe(SmsService.Dispose);
+                },
+                join => AppLogger.Shutdown(join),            // last, so everything above still gets logged
+                line => AppLogger.Log("Exit", line));
+        }
 
         public override void Initialize()
         {
@@ -110,7 +127,7 @@ namespace OrbitalSIP
             SipService.CallStateChanged += _ => PhoneLink?.NotifyChanged();
             SipService.RegistrationStatusChanged += _ => PhoneLink?.NotifyChanged();
             SipService.MuteChanged += () => PhoneLink?.NotifyChanged();
-            AppDomain.CurrentDomain.ProcessExit += (_, __) => StopPhoneLinkOnExit();
+            AppDomain.CurrentDomain.ProcessExit += (_, __) => RunExitOnce();
 
             if (ApplicationLifetime is IClassicDesktopStyleApplicationLifetime desktop)
             {
@@ -138,33 +155,8 @@ namespace OrbitalSIP
                 // can't be opened (the waveInOpen failure that caused one-way audio).
                 AudioDeviceCheck.RunInBackground();
 
-                desktop.Exit += (_, __) =>
-                {
-                    // Also stopped by MainWindow.ShutdownApp, but that is the in-app exit
-                    // button only: the tray menu's Exit calls desktop.Shutdown() directly,
-                    // and this handler is the one path both of them go through.
-                    // ONE deadline for the whole exit (link, disposals, log): past it the process goes anyway.
-                    var exitStarted = Environment.TickCount64;
-                    TimeSpan Left() => TimeSpan.FromMilliseconds(Math.Max(0, 3000 - (Environment.TickCount64 - exitStarted)));
-                    StopPhoneLinkOnExit();
-                    static void Safe(Action a) { try { a(); } catch (Exception ex) { AppLogger.Log("Exit", $"dispose failed ({ex.GetType().Name})"); } }
-                    Safe(App.NavBadges.Dispose);
-                    Safe(App.Updater.Dispose);
-                    Safe(App.GlobalHotkeys.Stop);                 // the keyboard hook is removed on the thread that installed it
-                    var rest = Task.Run(() =>
-                    {
-                        Safe(SoundService.Dispose);
-                        Safe(SipService.Dispose);
-                        Safe(ScriptService.Dispose);
-                        Safe(LeadService.Dispose);
-                        Safe(TaskService.Dispose);
-                        Safe(CallInfoService.Dispose);
-                        Safe(FlowsService.Dispose);
-                        Safe(SmsService.Dispose);
-                    });
-                    if (!rest.Wait(Left())) AppLogger.Log("Exit", "disposals did not finish within the exit deadline");
-                    AppLogger.Shutdown(TimeSpan.FromMilliseconds(Math.Max(200, Left().TotalMilliseconds)));   // last, so everything above still gets logged
-                };
+                // The one path the in-app exit button and the tray's Exit both go through.
+                desktop.Exit += (_, __) => RunExitOnce();
             }
 
             base.OnFrameworkInitializationCompleted();

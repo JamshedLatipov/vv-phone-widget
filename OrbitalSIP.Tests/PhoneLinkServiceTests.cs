@@ -215,11 +215,23 @@ public class PhoneLinkServiceTests
     [Fact]
     public async Task No_free_port_never_registers_and_logs_once()
     {
-        var p = Harness.FreePort();
+        // Two neighbouring ports that really opened: Windows may reserve p+1 (an excluded range), so a pair is searched for.
         var blockers = new List<TcpListener>();
+        var p = 0;
+        for (var attempt = 0; attempt < 50 && blockers.Count < 2; attempt++)
+        {
+            foreach (var old in blockers) old.Stop();
+            blockers.Clear();
+            p = Harness.FreePort();
+            try
+            {
+                for (var i = p; i <= p + 1; i++) { var l = new TcpListener(IPAddress.Loopback, i); l.Start(); blockers.Add(l); }
+            }
+            catch (SocketException) { }
+        }
+        Assert.Equal(2, blockers.Count);
         try
         {
-            for (var i = p; i <= p + 1; i++) { var l = new TcpListener(IPAddress.Loopback, i); l.Start(); blockers.Add(l); }
             await using var r = Rig.Make(ports: new PortRange(p, p + 1));
             await Until(() => r.Service.Status == PhoneLinkStatus.NoFreePort);
             await Task.Delay(500);

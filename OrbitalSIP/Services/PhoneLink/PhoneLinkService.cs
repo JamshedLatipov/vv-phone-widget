@@ -337,6 +337,9 @@ public sealed class PhoneLinkService : IAsyncDisposable
     /// </summary>
     public Task StopAsync(int closeCode) => StopAsync(closeCode, PhoneLinkStopMode.Exit);
 
+    /// <summary>The hard stop for an exit whose budget is spent: sockets down at once, nothing awaited.</summary>
+    public void AbortNow() { PhoneLinkServer? srv; lock (_serverGate) srv = _server; srv?.Abort(); }
+
     /// <summary>
     /// <paramref name="mode"/> SessionEnded: tabs and listener go, the SIP registration stays (the operator is still on the
     /// phone; SIP is withdrawn only on exit or an explicit sign-out) and no DELETE is tried (the Bearer is gone: the

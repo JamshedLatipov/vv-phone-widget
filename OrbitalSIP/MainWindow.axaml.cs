@@ -1488,7 +1488,6 @@ namespace OrbitalSIP
         /// </summary>
         private void ShutdownApp()
         {
-            App.StopPhoneLinkOnExit();
             App.NavBadges.Stop();
 
             if (Application.Current?.ApplicationLifetime is IClassicDesktopStyleApplicationLifetime desktop)
