@@ -79,13 +79,15 @@ public sealed class Harness : IAsyncDisposable
     public async ValueTask DisposeAsync() { await Server.DisposeAsync(); }
 
     // ── клиентская сторона ────────────────────────────────────────────────
-    public async Task<ClientWebSocket> ConnectAsync(string origin = Origin)
+    public Task<ClientWebSocket> ConnectAsync(string origin = Origin) => ConnectToAsync(Port, origin);
+
+    public static async Task<ClientWebSocket> ConnectToAsync(int port, string origin = Origin)
     {
         var ws = new ClientWebSocket();
         ws.Options.AddSubProtocol(PhoneLinkConstants.Subprotocol);
         ws.Options.SetRequestHeader("Origin", origin);
         using var cts = new CancellationTokenSource(5000);
-        await ws.ConnectAsync(new Uri($"ws://127.0.0.1:{Port}/phone-link"), cts.Token);
+        await ws.ConnectAsync(new Uri($"ws://127.0.0.1:{port}/phone-link"), cts.Token);
         return ws;
     }
 

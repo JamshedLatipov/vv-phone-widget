@@ -60,7 +60,7 @@ public sealed class RawClient : IDisposable
         var ms = new MemoryStream();
         ms.WriteByte((byte)((fin ? 0x80 : 0) | opcode));
         var len = declaredLength ?? payload.Length;
-        var maskBit = masked ? 0x80 : 0;
+        var maskBit = masked ? 0x80L : 0L;
         if (len < 126) ms.WriteByte((byte)(maskBit | len));
         else if (len <= ushort.MaxValue) { ms.WriteByte((byte)(maskBit | 126)); ms.WriteByte((byte)(len >> 8)); ms.WriteByte((byte)len); }
         else { ms.WriteByte((byte)(maskBit | 127)); for (var i = 7; i >= 0; i--) ms.WriteByte((byte)(len >> (8 * i))); }

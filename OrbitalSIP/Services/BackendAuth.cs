@@ -61,6 +61,15 @@ public static class BackendAuth
     /// </summary>
     public static event Action? SessionExpired;
 
+    /// <summary>Raised by the sign-in screen once the SIP credentials are fetched and App.SipService.Start(settings) has run: from this moment CurrentSettings holds the access token and the SIP login.</summary>
+    public static event Action? SessionReady;
+
+    public static void NotifySessionReady()
+    {
+        try { SessionReady?.Invoke(); }
+        catch (Exception ex) { AppLogger.Log("BackendAuth", $"SessionReady handler threw ({ex.GetType().Name})."); }   // a subscriber must not break sign-in
+    }
+
     /// <summary>Called after a successful sign-in, so a later expiry can be announced again.</summary>
     public static void BeginSession()
     {

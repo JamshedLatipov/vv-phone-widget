@@ -153,6 +153,7 @@ namespace OrbitalSIP.Views
                     settings.Password = sipCreds.Password;
 
                     App.SipService.Start(settings);
+                    BackendAuth.NotifySessionReady();
                     _ = App.StatusService.SetStateAsync("offline", null);
                     App.StatusService.StartPolling();
                     OnLoginSuccess?.Invoke(this, EventArgs.Empty);

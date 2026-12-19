@@ -36,6 +36,18 @@ namespace OrbitalSIP.Services
         public string Transport { get; set; } = "UDP";  // UDP | TCP | TLS
         public string BackendUrl { get; set; } = "";
 
+        /// <summary>
+        /// The link between this app and a CRM browser tab (PhoneLink): on by default. False keeps the local port
+        /// closed and the app out of the CRM's registry on this workstation. Edited in sip-settings.json.
+        /// </summary>
+        public bool LinkEnabled { get; set; } = true;
+
+        /// <summary>
+        /// "min-max" for the local port the link listens on (1024-65535). Only for a range taken by other software; the CRM tab
+        /// learns the real port from the CRM, so changing it is safe. Anything unparseable falls back to 47810-47829.
+        /// </summary>
+        public string LinkPortRange { get; set; } = "47810-47829";
+
         /// <summary>NAudio WaveOut device index. -1 = system default.</summary>
         public int AudioOutDeviceIndex { get; set; } = -1;
         /// <summary>NAudio WaveIn device index. -1 = system default.</summary>

@@ -150,6 +150,7 @@ namespace OrbitalSIP
             if (hasCredentials)
             {
                 sip.Start(settings);
+                if (!string.IsNullOrEmpty(sip.CurrentSettings.AccessToken)) BackendAuth.NotifySessionReady();
                 _ = App.StatusService.SetStateAsync("offline", null);
                 App.StatusService.StartPolling();
                 App.NavBadges.Start();
@@ -171,6 +172,22 @@ namespace OrbitalSIP
 
             // Handle tel:/callto:/sip: links opened while the app is already running.
             Program.DialRequested += OnProtocolDialRequested;
+
+            // What the CRM link may do on the UI side. A dial never raises the window over the operator's work.
+            App.PhoneLinkUi = new Services.PhoneLink.PhoneLinkUi(
+                dialOnUi: number =>
+                {
+                    var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                    Dispatcher.UIThread.Post(() =>
+                    {
+                        var s = App.SipService.CurrentSettings;
+                        if (string.IsNullOrEmpty(s.Username) || string.IsNullOrEmpty(s.Password) || App.SipService.State != CallState.Idle) { tcs.SetResult(false); return; }
+                        StartOutgoingCall(number);
+                        tcs.SetResult(true);
+                    });
+                    return tcs.Task;
+                },
+                transfer: TransferForLinkAsync);
 
             // Handle a tel: link that launched the app itself.
             if (!string.IsNullOrEmpty(Program.InitialDialNumber))
@@ -204,6 +221,7 @@ namespace OrbitalSIP
 
         protected override void OnClosed(System.EventArgs e)
         {
+            App.PhoneLinkUi = null;
             Program.DialRequested -= OnProtocolDialRequested;
             HttpErrorNotifier.ErrorOccurred -= OnHttpErrorOccurred;
             BackendAuth.SessionExpired -= OnSessionExpired;
@@ -836,6 +854,20 @@ namespace OrbitalSIP
         /// exists for button clicks: a softphone that dies mid-call because a transfer
         /// threw is a worse outcome than any transfer failure.
         /// </summary>
+        /// <summary>The same routing as <see cref="RouteTransferAsync"/>, but the outcome goes back to the CRM tab instead of a toast.</summary>
+        private async Task<bool> TransferForLinkAsync(TransferRequest request, CancellationToken ct)
+        {
+            var result = await _transferService.TransferAsync(request.Kind, request.Value, request.CallerNumber, ct);
+            switch (TransferOutcomePresenter.SelectAction(request.Kind, result.Outcome))
+            {
+                case TransferOutcomeAction.NotifySuccess: return true;
+                case TransferOutcomeAction.ReferFallback: return await App.SipService.BlindTransferAsync(request.Value);
+                default:
+                    AppLogger.Log("Transfer", $"Transfer from the CRM tab failed: {result.Error ?? "<empty>"}");
+                    return false;
+            }
+        }
+
         private async Task RouteTransferAsync(TransferRequest request)
         {
             // Cancelled from OnCallStateChanged the moment this call goes Idle, so a
@@ -1415,6 +1447,7 @@ namespace OrbitalSIP
         /// </summary>
         private void ShutdownApp()
         {
+            App.StopPhoneLinkOnExit();
             App.NavBadges.Stop();
 
             if (Application.Current?.ApplicationLifetime is IClassicDesktopStyleApplicationLifetime desktop)

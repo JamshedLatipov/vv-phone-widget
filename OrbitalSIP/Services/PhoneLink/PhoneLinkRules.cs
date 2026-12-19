@@ -44,6 +44,16 @@ public static class PhoneLinkRules
         return h == $"127.0.0.1:{port}" || h == $"localhost:{port}";
     }
 
+    /// <summary>"min-max", both 1024-65535 and min &lt;= max; anything else is the default range.</summary>
+    public static PortRange ParsePortRange(string? text)
+    {
+        if (text is null) return PortRange.Default;
+        var parts = text.Trim().Split('-');
+        if (parts.Length != 2 || !int.TryParse(parts[0].Trim(), System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var min)
+            || !int.TryParse(parts[1].Trim(), System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var max)) return PortRange.Default;
+        return min is >= 1024 and <= 65535 && max is >= 1024 and <= 65535 && min <= max ? new PortRange(min, max) : PortRange.Default;
+    }
+
     /// <summary>-1/0/1 по числовым частям до первого `+`/`-`; null — версия нечитаема.</summary>
     public static int? CompareVersions(string a, string b)
     {

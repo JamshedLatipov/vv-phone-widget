@@ -4,6 +4,7 @@ using Avalonia;
 using Avalonia.Markup.Xaml;
 using Avalonia.Controls.ApplicationLifetimes;
 using OrbitalSIP.Services;
+using OrbitalSIP.Services.PhoneLink;
 
 namespace OrbitalSIP
 {
@@ -40,6 +41,45 @@ namespace OrbitalSIP
         /// dialer's stats panel, which used to fetch the same URL on a timer of its own.</summary>
         public static readonly NavBadgeService      NavBadges     = new NavBadgeService();
 
+        /// <summary>The link to CRM browser tabs (PhoneLink). Null until the first sign-in.</summary>
+        public static PhoneLinkService? PhoneLink { get; private set; }
+        /// <summary>Set by MainWindow: what the link may do on the UI thread (dial, transfer).</summary>
+        public static PhoneLinkUi? PhoneLinkUi { get; set; }
+        private static readonly object PhoneLinkGate = new();
+
+        /// <summary>Builds the link on first use (the token and URL are read lazily on every request) and starts it.</summary>
+        public static void StartPhoneLink()
+        {
+            PhoneLinkService link;
+            lock (PhoneLinkGate)
+            {
+                PhoneLink ??= new PhoneLinkService(
+                    new PhoneLinkRegistrar(BackendHttp.CreateClient(TimeSpan.FromSeconds(5)),
+                        () => SipService.CurrentSettings.AccessToken, () => SipService.CurrentSettings.BackendUrl),
+                    new SipPhoneLinkHost(SipService,
+                        (request, ct) => PhoneLinkUi is { } ui ? ui.Transfer(request, ct) : Task.FromResult(false),
+                        number => PhoneLinkUi is { } ui ? ui.DialOnUi(number) : Task.FromResult(false),
+                        () => !string.IsNullOrEmpty(SipService.CurrentSettings.Username) && !string.IsNullOrEmpty(SipService.CurrentSettings.Password)),
+                    UpdateService.CurrentVersion.ToString(3),
+                    number => ScriptService.GetChannelUniqueIdAsync(number, notifyErrors: false),
+                    budget => SipService.UnregisterAsync(budget),
+                    () => SipService.CurrentSettings.LinkEnabled,
+                    () => PhoneLinkRules.ParsePortRange(SipService.CurrentSettings.LinkPortRange),
+                    PhoneLinkTimings.Default);
+                link = PhoneLink;
+            }
+            link.Start();
+        }
+
+        /// <summary>Stops the link on exit. Not on the UI thread: await continuations would return to a blocked context and the budget would run out doing nothing.</summary>
+        public static void StopPhoneLinkOnExit()
+        {
+            var link = PhoneLink;
+            if (link is null) return;
+            try { Task.Run(() => link.StopAsync(PhoneLinkConstants.CloseLoggedOut)).Wait(PhoneLinkTimings.Default.StopBudget + TimeSpan.FromMilliseconds(200)); }
+            catch (Exception ex) { AppLogger.Log("PhoneLink", $"stop on exit failed ({ex.GetType().Name})"); }
+        }
+
         public override void Initialize()
         {
             AvaloniaXamlLoader.Load(this);
@@ -51,6 +91,13 @@ namespace OrbitalSIP
             var initI18n = Services.I18nService.Instance;
             initI18n.LoadLanguage(startupSettings.Language);
             BackendHttp.WarnIfInsecure(startupSettings.BackendUrl);
+
+            BackendAuth.SessionReady += () => StartPhoneLink();
+            BackendAuth.SessionExpired += () => _ = Task.Run(() => PhoneLink?.StopAsync(PhoneLinkConstants.CloseLoggedOut));
+            SipService.CallStateChanged += _ => PhoneLink?.NotifyChanged();
+            SipService.RegistrationStatusChanged += _ => PhoneLink?.NotifyChanged();
+            SipService.MuteChanged += () => PhoneLink?.NotifyChanged();
+            AppDomain.CurrentDomain.ProcessExit += (_, __) => StopPhoneLinkOnExit();
 
             if (ApplicationLifetime is IClassicDesktopStyleApplicationLifetime desktop)
             {
@@ -83,6 +130,7 @@ namespace OrbitalSIP
                     // Also stopped by MainWindow.ShutdownApp, but that is the in-app exit
                     // button only: the tray menu's Exit calls desktop.Shutdown() directly,
                     // and this handler is the one path both of them go through.
+                    StopPhoneLinkOnExit();
                     App.NavBadges.Dispose();
                     App.Updater.Dispose();
                     App.GlobalHotkeys.Stop();
