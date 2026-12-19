@@ -108,6 +108,37 @@ public class TransferServiceTests
     }
 
     [Fact]
+    public async Task CancelBeforePost_stops_the_lookup_and_nothing_is_posted()
+    {
+        var seen = new List<string>();
+        using var handler = new RecordingHandler(r => { seen.Add(r.RequestUri!.AbsolutePath); return JsonResponse("""{ "uniqueid": "1.2" }"""); });
+        using var client = new HttpClient(handler);
+        using var service = new TransferService(client, Settings, ownsHttpClient: false);
+        using var cts = new CancellationTokenSource();
+        cts.Cancel();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => service.TransferAsync(
+            TransferTargetKind.Extension, "1042", "+992900000000", CancellationToken.None, cts.Token));
+        Assert.DoesNotContain(seen, p => p.Contains("calls/transfer"));
+    }
+
+    [Fact]
+    public async Task CancelBeforePost_after_the_POST_is_out_does_not_abort_the_answer()
+    {
+        using var handler = new RecordingHandler(r => r.RequestUri!.AbsolutePath.Contains("channel-uniqueid")
+            ? JsonResponse("""{ "uniqueid": "1.2" }""") : JsonResponse("""{ "ok": true }"""));
+        using var client = new HttpClient(handler);
+        using var service = new TransferService(client, Settings, ownsHttpClient: false);
+        using var cts = new CancellationTokenSource();
+
+        var result = await service.TransferAsync(
+            TransferTargetKind.Extension, "1042", "+992900000000", CancellationToken.None, cts.Token,
+            onRequestSent: () => cts.Cancel());              // the BYE of the finished call lands right after the POST left
+
+        Assert.Equal(TransferOutcome.Ok, result.Outcome);
+    }
+
+    [Fact]
     public async Task TransferAsync_ReportsAnUnresolvedChannelDistinctlySoTheCallerCanFallBack()
     {
         using var handler = new RecordingHandler(_ => JsonResponse("""{ }"""));

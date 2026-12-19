@@ -1,4 +1,4 @@
-using Avalonia.Controls.ApplicationLifetimes;
+﻿using Avalonia.Controls.ApplicationLifetimes;
 using Avalonia.Controls.Primitives;
 using Avalonia.LogicalTree;
 using Avalonia.VisualTree;
@@ -891,30 +891,21 @@ namespace OrbitalSIP
         /// <summary>The same routing as <see cref="RouteTransferAsync"/>, but the outcome goes back to the CRM tab instead of a toast.</summary>
         private async Task<bool?> TransferForLinkAsync(string callId, TransferRequest request, CancellationToken ct)
         {
-            // Bound to the call the tab saw: checked before the lookup, cancelled the moment this call ends, checked again
-            // before anything is reported, and the REFER itself re-checks the id in the SIP lock.
+            // The end of this call cancels the work only until the transfer POST is out (see LinkTransfer): a successful
+            // transfer ends the operator's own call, and its BYE may arrive before the HTTP answer.
             var sip = App.SipService;
-            if (sip.ActiveCallId != callId) return null;
-            using var bound = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            void OnState(CallState s) { if (s == CallState.Idle || sip.ActiveCallId != callId) { try { bound.Cancel(); } catch (ObjectDisposedException) { } } }
+            using var bye = new CancellationTokenSource();
+            void OnState(CallState st) { if (st == CallState.Idle || sip.ActiveCallId != callId) { try { bye.Cancel(); } catch (ObjectDisposedException) { } } }
             sip.CallStateChanged += OnState;
             try
             {
-                if (sip.ActiveCallId != callId) return null;
-                var result = await _transferService.TransferAsync(request.Kind, request.Value, request.CallerNumber, bound.Token);
-                if (sip.ActiveCallId != callId) return null;     // the call changed under the lookup: whatever it found is not for this call
-                switch (TransferOutcomePresenter.SelectAction(request.Kind, result.Outcome))
-                {
-                    case TransferOutcomeAction.NotifySuccess: return true;
-                    case TransferOutcomeAction.ReferFallback:
-                        if (!await sip.BlindTransferAsync(request.Value, callId, bound.Token)) return sip.ActiveCallId == callId ? false : null;
-                        return true;
-                    default:
-                        AppLogger.Log("Transfer", $"Transfer from the CRM tab failed: outcome {result.Outcome}.");   // the CRM's error text stays out of the log
-                        return false;
-                }
+                return await Services.PhoneLink.LinkTransfer.RunAsync(
+                    request.Kind,
+                    (beforePost, onSent) => _transferService.TransferAsync(request.Kind, request.Value, request.CallerNumber, ct, beforePost, onSent),
+                    async () => await sip.BlindTransferAsync(request.Value, callId, ct) ? true : (sip.ActiveCallId == callId ? false : (bool?)null),
+                    () => sip.ActiveCallId == callId,
+                    bye.Token).ConfigureAwait(true);
             }
-            catch (OperationCanceledException) when (sip.ActiveCallId != callId) { return null; }
             finally { sip.CallStateChanged -= OnState; }
         }
 
