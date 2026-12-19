@@ -201,6 +201,19 @@
                      Value="&quot;[INSTALLFOLDER]$(ExeName)&quot; &quot;%1&quot;" />
     </Component>
 
+    <!-- proffi-phone: our own scheme (the CRM tab opens this window with it). Owned entirely by us, so no "do not hijack" condition. -->
+    <Component Id="PhoneLinkScheme" Directory="INSTALLFOLDER" Guid="535fb63f-405c-4fd3-8651-9732d3cb6c7b">
+      <RegistryValue Root="HKLM" Key="Software\Classes\proffi-phone"
+                     Type="string" Value="URL:PROFFI Phone Protocol" />
+      <RegistryValue Root="HKLM" Key="Software\Classes\proffi-phone"
+                     Type="string" Name="URL Protocol" Value="" />
+      <RegistryValue Root="HKLM" Key="Software\Classes\proffi-phone\DefaultIcon"
+                     Type="string" Value="[INSTALLFOLDER]$(ExeName),0" />
+      <RegistryValue Root="HKLM" Key="Software\Classes\proffi-phone\shell\open\command"
+                     Type="string" KeyPath="yes"
+                     Value="&quot;[INSTALLFOLDER]$(ExeName)&quot; --open &quot;%1&quot;" />
+    </Component>
+
     <!-- 3. Capabilities, so Windows offers us under Settings > Default apps >
          "Choose defaults by link type". Unconditional: this only nominates a
          candidate, it claims nothing, and sip is safe to declare here for
@@ -241,6 +254,7 @@
       <ComponentRef Id="TelProgId" />
       <ComponentRef Id="TelScheme" />
       <ComponentRef Id="CalltoScheme" />
+      <ComponentRef Id="PhoneLinkScheme" />
       <ComponentRef Id="AppCapabilities" />
     </Feature>
   </Package>
