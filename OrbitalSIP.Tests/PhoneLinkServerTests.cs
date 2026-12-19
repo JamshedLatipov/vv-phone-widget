@@ -240,7 +240,7 @@ public class PhoneLinkServerTests
 
     // 5
     [Theory]
-    [InlineData("""{"v":1,"type":"cmd.hangup","id":"c-1"}""")]
+    [InlineData("""{"v":1,"type":"cmd.hangup","id":"c-1","callId":"call-1"}""")]
     [InlineData("""{"v":1,"type":"ping","t":1}""")]
     public async Task Command_or_ping_before_auth_ok_closes_4005(string frame)
     {
@@ -326,19 +326,50 @@ public class PhoneLinkServerTests
 
     // 8
     [Fact]
-    public async Task Fourth_unauthenticated_connection_evicts_the_oldest_instead_of_being_refused()
+    public async Task Fourth_unauthenticated_connection_is_refused_503_and_never_evicts_one_that_is_authenticating()
     {
         await using var h = Harness.Start();
         var held = new List<ClientWebSocket>();
         for (var i = 0; i < 3; i++) { var w = await h.ConnectAsync(); await Harness.RecvFrameAsync<HelloFrame>(w); held.Add(w); }
 
-        using var fourth = await h.ConnectAsync();          // 101, not 503
-        await Harness.RecvFrameAsync<HelloFrame>(fourth);
+        // the fourth is turned away at once with 503 (the cap is enforced where the connection is accepted)
+        var ex = await Assert.ThrowsAsync<WebSocketException>(() => h.ConnectAsync());
+        Assert.Contains("503", ex.Message);
 
-        var (text, close) = await Harness.RecvAsync(held[0]);
-        Assert.Null(text);
-        Assert.NotNull(close);                               // the oldest one was dropped
+        // nobody was evicted: the three that were still authenticating are alive and can still authenticate
+        foreach (var w in held) Assert.Equal(WebSocketState.Open, w.State);
+        await Harness.SendAsync(held[0], Harness.AuthJson());
+        await Harness.RecvFrameAsync<AuthOkFrame>(held[0]);
+
+        // the slot freed by the first one lets the next in
+        using var next = await h.ConnectAsync();
+        await Harness.RecvFrameAsync<HelloFrame>(next);
         foreach (var w in held) w.Dispose();
+    }
+
+    [Fact]
+    public async Task A_burst_of_connections_is_capped_where_it_is_accepted()
+    {
+        await using var h = Harness.Start();
+        var raw = new List<TcpClient>();
+        try
+        {
+            for (var i = 0; i < 30; i++)
+            {
+                var c = new TcpClient(); await c.ConnectAsync("127.0.0.1", h.Port); raw.Add(c);    // sockets that say nothing
+            }
+            // exactly the cap holds a slot; every other socket is answered 503 and closed
+            var refused = 0;
+            foreach (var c in raw)
+            {
+                var s = c.GetStream(); var buf = new byte[64];
+                using var t = new CancellationTokenSource(600);
+                try { var n = await s.ReadAsync(buf, t.Token); if (n > 0 && Encoding.ASCII.GetString(buf, 0, n).StartsWith("HTTP/1.1 503")) refused++; }
+                catch (OperationCanceledException) { }
+            }
+            Assert.InRange(refused, 30 - 3 - 8, 30 - 3);       // 3 slots; the refusal path itself is bounded, so a few sockets are dropped silently
+        }
+        finally { foreach (var c in raw) c.Dispose(); }
     }
 
     // 9
@@ -395,7 +426,7 @@ public class PhoneLinkServerTests
     {
         await using var h = Harness.Start();
         using var ws = await h.AuthenticatedAsync();
-        await Harness.SendAsync(ws, """{"v":1,"type":"cmd.hold","id":"c-2"}""");
+        await Harness.SendAsync(ws, """{"v":1,"type":"cmd.hold","id":"c-2","callId":"call-1"}""");
         var bad = await Harness.RecvFrameAsync<AckFrame>(ws);
         Assert.Equal(("c-2", AckCode.BadArgs), (bad.Id, bad.Code));
         await Harness.SendAsync(ws, """{"v":1,"type":"cmd.reboot","id":"c-9"}""");
@@ -413,9 +444,9 @@ public class PhoneLinkServerTests
     {
         await using var h = Harness.Start();
         using var ws = await h.AuthenticatedAsync();
-        for (var i = 0; i < 30; i++) await Harness.SendAsync(ws, $$"""{"v":1,"type":"cmd.hangup","id":"c-{{i}}"}""");
+        for (var i = 0; i < 30; i++) await Harness.SendAsync(ws, $$"""{"v":1,"type":"cmd.hangup","id":"c-{{i}}","callId":"call-1"}""");
         for (var i = 0; i < 30; i++) Assert.Null((await Harness.RecvFrameAsync<AckFrame>(ws)).Code);
-        await Harness.SendAsync(ws, """{"v":1,"type":"cmd.hangup","id":"c-30"}""");
+        await Harness.SendAsync(ws, """{"v":1,"type":"cmd.hangup","id":"c-30","callId":"call-1"}""");
         Assert.Equal(4005, await Harness.WaitCloseAsync(ws));
     }
 
@@ -499,15 +530,15 @@ public class PhoneLinkServerTests
         await using var h = Harness.Start();
         using var ws = await h.AuthenticatedAsync();
         h.Sink.Custom = (_, _) => throw new InvalidOperationException("boom");
-        await Harness.SendAsync(ws, """{"v":1,"type":"cmd.hangup","id":"c-1"}""");
+        await Harness.SendAsync(ws, """{"v":1,"type":"cmd.hangup","id":"c-1","callId":"call-1"}""");
         Assert.Equal(AckCode.Failed, (await Harness.RecvFrameAsync<AckFrame>(ws)).Code);
 
         h.Sink.Custom = async (_, ct) => { await Task.Delay(Timeout.Infinite, ct); return null; };
-        await Harness.SendAsync(ws, """{"v":1,"type":"cmd.hangup","id":"c-2"}""");
+        await Harness.SendAsync(ws, """{"v":1,"type":"cmd.hangup","id":"c-2","callId":"call-1"}""");
         Assert.Equal(AckCode.Failed, (await Harness.RecvFrameAsync<AckFrame>(ws, 6000)).Code);
 
         h.Sink.Custom = null;
-        await Harness.SendAsync(ws, """{"v":1,"type":"cmd.hangup","id":"c-3"}""");
+        await Harness.SendAsync(ws, """{"v":1,"type":"cmd.hangup","id":"c-3","callId":"call-1"}""");
         Assert.Null((await Harness.RecvFrameAsync<AckFrame>(ws)).Code);
     }
 
@@ -604,8 +635,8 @@ public class PhoneLinkServerTests
     {
         await using var h = Harness.Start();
         using var ws = await h.AuthenticatedAsync();
-        await Harness.SendAsync(ws, """{"v":1,"type":"cmd.hold","id":"c-1","on":true}""");
-        await Harness.SendAsync(ws, """{"v":1,"type":"cmd.hold","id":"c-1","on":true}""");
+        await Harness.SendAsync(ws, """{"v":1,"type":"cmd.hold","id":"c-1","callId":"call-1","on":true}""");
+        await Harness.SendAsync(ws, """{"v":1,"type":"cmd.hold","id":"c-1","callId":"call-1","on":true}""");
         var a1 = await Harness.RecvFrameAsync<AckFrame>(ws);
         var a2 = await Harness.RecvFrameAsync<AckFrame>(ws);
         Assert.Equal(a1, a2);
@@ -613,15 +644,15 @@ public class PhoneLinkServerTests
 
         for (var i = 2; i <= 64; i++)                                       // 64 distinct ids in all, paced under the 30/s limit
         {
-            await Harness.SendAsync(ws, $$"""{"v":1,"type":"cmd.hangup","id":"d-{{i}}"}""");
+            await Harness.SendAsync(ws, $$"""{"v":1,"type":"cmd.hangup","id":"d-{{i}}","callId":"call-1"}""");
             await Harness.RecvFrameAsync<AckFrame>(ws);
             if (i % 20 == 0) await Task.Delay(1100);
         }
         Assert.Equal(64, h.Sink.Count);
         await Task.Delay(1100);
-        await Harness.SendAsync(ws, """{"v":1,"type":"cmd.hangup","id":"d-65"}""");   // pushes c-1 out of the memory
+        await Harness.SendAsync(ws, """{"v":1,"type":"cmd.hangup","id":"d-65","callId":"call-1"}""");   // pushes c-1 out of the memory
         await Harness.RecvFrameAsync<AckFrame>(ws);
-        await Harness.SendAsync(ws, """{"v":1,"type":"cmd.hold","id":"c-1","on":true}""");
+        await Harness.SendAsync(ws, """{"v":1,"type":"cmd.hold","id":"c-1","callId":"call-1","on":true}""");
         await Harness.RecvFrameAsync<AckFrame>(ws);
         Assert.Equal(66, h.Sink.Count);                                      // executed again
     }
@@ -667,5 +698,64 @@ public class PhoneLinkServerTests
         Assert.Contains("403", log);
         foreach (var secret in new[] { "evil.example", Harness.Token, Harness.Confirm, Harness.Origin })
             Assert.DoesNotContain(secret, log);
+    }
+}
+
+public class PhoneLinkServerReviewTests
+{
+    [Fact]
+    public async Task A_command_sent_back_to_back_with_auth_is_answered_after_auth_ok()
+    {
+        await using var h = Harness.Start();
+        h.Sink.Result = null;
+        using var c = await RawClient.ConnectAsync(h.Port);
+        await c.ReadTextAsync();                                                       // hello
+        await c.SendFrameAsync(0x1, true, true, Encoding.UTF8.GetBytes(Harness.AuthJson()));
+        await c.SendFrameAsync(0x1, true, true, Encoding.UTF8.GetBytes("{\"v\":1,\"type\":\"cmd.hangup\",\"id\":\"c-1\",\"callId\":\"call-1\"}"));
+        var first = await c.ReadTextAsync();
+        Assert.Contains("auth_ok", first);                                              // never an ack before the confirmation
+        var seen = new List<string> { first };
+        for (var i = 0; i < 2; i++) seen.Add(await c.ReadTextAsync());
+        Assert.Contains(seen, t => t.Contains("\"ack\""));
+        Assert.Equal(1, h.Sink.Count);
+    }
+
+    [Fact]
+    public async Task A_refused_id_stays_refused_and_cannot_be_reused_for_a_good_command()
+    {
+        await using var h = Harness.Start();
+        using var ws = await h.AuthenticatedAsync();
+        await Harness.SendAsync(ws, "{\"v\":1,\"type\":\"cmd.hold\",\"id\":\"same\"}");                      // bad_args: no `on`, no callId
+        var first = await Harness.RecvFrameAsync<AckFrame>(ws);
+        Assert.Equal(AckCode.BadArgs, first.Code);
+        await Harness.SendAsync(ws, "{\"v\":1,\"type\":\"cmd.hangup\",\"id\":\"same\",\"callId\":\"call-1\"}");    // same id, now valid
+        var second = await Harness.RecvFrameAsync<AckFrame>(ws);
+        Assert.Equal(AckCode.BadArgs, second.Code);                                       // the first answer repeats
+        Assert.Equal(0, h.Sink.Count);                                                    // and nothing was executed
+    }
+
+    [Fact]
+    public async Task An_accepted_token_does_not_spend_the_verify_budget_a_refused_one_does()
+    {
+        await using var h = Harness.Start(o => o with { VerifyPerMinute = 2 });
+        for (var i = 0; i < 5; i++)
+        {
+            using var ws = await h.AuthenticatedAsync();                                  // five good tabs in a row with a budget of two
+        }
+        Assert.Equal(5, h.Verifier.Calls);
+    }
+
+    [Fact]
+    public async Task Sessions_that_end_by_a_network_drop_leave_no_writer_behind()
+    {
+        await using var h = Harness.Start();
+        for (var i = 0; i < 20; i++)
+        {
+            var c = await RawClient.AuthenticatedAsync(h.Port);
+            c.Tcp.Client.LingerState = new System.Net.Sockets.LingerOption(true, 0);       // RST, not a close handshake
+            c.Dispose();
+        }
+        for (var i = 0; i < 100 && h.Server.TabCount > 0; i++) await Task.Delay(30);
+        Assert.Equal(0, h.Server.TabCount);
     }
 }

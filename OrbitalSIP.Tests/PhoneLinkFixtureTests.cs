@@ -9,7 +9,7 @@ namespace OrbitalSIP.Tests;
 public class PhoneLinkFixtureTests
 {
     /// <summary>Та же сумма стоит в libs/shared/src/types/phone-link.types.vitest.ts (CRM): расхождение копий краснит обе стороны.</summary>
-    private const string FixtureSha256 = "2f4c204d710609488ce10f12dfb4bb9f11decbf8173afefee0a2924f572ba670";
+    private const string FixtureSha256 = "a3744c68b170b33f15c1d28f319fba5888b1a59daded8c19b9e3e9f66adc4573";
 
     private static readonly string Raw = File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "Fixtures", "phone-link-v1.json"));
     private static readonly JsonNode Fixture = JsonNode.Parse(Raw)!;

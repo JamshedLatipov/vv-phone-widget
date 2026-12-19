@@ -47,7 +47,7 @@ public sealed class PhoneLinkServer : IAsyncDisposable
     private readonly CancellationTokenSource _cts = new();
     private readonly List<PhoneLinkSession> _sessions = new();  // авторизованные
     private readonly LinkedList<TcpClient> _pending = new();    // ещё без auth_ok; при переполнении вытесняется самый старый
-    private readonly Queue<long> _verifyStamps = new();
+    private Queue<long> _verifyStamps = new();
     private readonly object _gate = new();
     private TcpListener? _listener;
     private int _seq;
@@ -86,25 +86,49 @@ public sealed class PhoneLinkServer : IAsyncDisposable
             catch (OperationCanceledException) { return; }
             catch (ObjectDisposedException) { return; }
             catch (SocketException) { await Task.Delay(100, CancellationToken.None).ConfigureAwait(false); continue; } // постоянная ошибка не крутит процессор
-            _ = Task.Run(() => HandleAsync(client, port));
+            // The slot is reserved HERE, before any work is queued: the cap bounds the sockets that are accepted, not just
+            // the ones that got as far as being listed. A connection over the cap is answered 503 and closed; it never
+            // evicts one that is still authenticating (a local process could otherwise starve the real tab by reconnecting).
+            var node = TryReserveSlot(client);
+            if (node is null) { RefuseBusy(client); continue; }
+            _ = Task.Run(() => HandleAsync(client, port, node));
         }
     }
 
-    private async Task HandleAsync(TcpClient client, int port)
+    private LinkedListNode<TcpClient>? TryReserveSlot(TcpClient client)
     {
-        LinkedListNode<TcpClient>? node = null;
+        lock (_gate)
+        {
+            if (_stopping || _pending.Count >= PhoneLinkConstants.MaxUnauthenticated) return null;
+            return _pending.AddLast(client);
+        }
+    }
+
+    private int _refusals;
+
+    private void RefuseBusy(TcpClient client)
+    {
+        // A flood of refusals is bounded too: past a few in flight the socket is just dropped.
+        if (Interlocked.Increment(ref _refusals) > 8) { Interlocked.Decrement(ref _refusals); try { client.Dispose(); } catch (Exception) { } return; }
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                using var t = new CancellationTokenSource(1000);
+                await PhoneLinkHandshake.WriteStatusAsync(client.GetStream(), 503, t.Token).ConfigureAwait(false);
+                _log("handshake refused: 503");
+                await LingerAsync(client).ConfigureAwait(false);
+            }
+            catch (Exception) { }
+            finally { try { client.Dispose(); } catch (Exception) { } Interlocked.Decrement(ref _refusals); }
+        });
+    }
+
+    private async Task HandleAsync(TcpClient client, int port, LinkedListNode<TcpClient> node)
+    {
         try
         {
             client.NoDelay = true;
-            lock (_gate)
-            {
-                if (_pending.Count >= PhoneLinkConstants.MaxUnauthenticated)
-                {
-                    try { _pending.First!.Value.Close(); } catch (Exception) { }   // вытесняем самого старого: слоты не отнять постоянным занятием
-                    _pending.RemoveFirst();
-                }
-                node = _pending.AddLast(client);
-            }
             var stream = client.GetStream();
 
             var (failure, head, leftover) = await PhoneLinkHandshake.ReadHeadAsync(stream, _o.HeadTimeout, _cts.Token).ConfigureAwait(false);
@@ -126,7 +150,7 @@ public sealed class PhoneLinkServer : IAsyncDisposable
             var ws = WebSocket.CreateFromStream(stream, new WebSocketCreationOptions
             { IsServer = true, SubProtocol = PhoneLinkConstants.Subprotocol, KeepAliveInterval = TimeSpan.Zero });
             var session = new PhoneLinkSession(ws, this, _o, _verifier, _sink, _log);
-            await session.RunAsync(() => { lock (_gate) { if (node?.List is not null) _pending.Remove(node); } }).ConfigureAwait(false);
+            await session.RunAsync(() => { lock (_gate) { if (node.List is not null) _pending.Remove(node); } }).ConfigureAwait(false);
         }
         catch (Exception ex)
         {
@@ -137,7 +161,7 @@ public sealed class PhoneLinkServer : IAsyncDisposable
         }
         finally
         {
-            lock (_gate) { if (node?.List is not null) _pending.Remove(node); }
+            lock (_gate) { if (node.List is not null) _pending.Remove(node); }
             await LingerAsync(client).ConfigureAwait(false);
             try { client.Dispose(); } catch (Exception) { }
         }
@@ -183,6 +207,16 @@ public sealed class PhoneLinkServer : IAsyncDisposable
             if (_verifyStamps.Count >= _o.VerifyPerMinute) return false;
             _verifyStamps.Enqueue(now); return true;
         }
+    }
+
+    /// <summary>
+    /// A verify the CRM accepted gives its slot back: the budget is spent only by refusals, so a real tab that
+    /// authenticates is never the one that runs the minute out. (A local process that forges the Origin can still spend
+    /// the refusals; the tab then gets `invalid` and retries on its own back-off.)
+    /// </summary>
+    internal void RefundVerifyBudget()
+    {
+        lock (_gate) { if (_verifyStamps.Count > 0) _verifyStamps = new Queue<long>(_verifyStamps.Skip(1)); }
     }
 
     /// <summary>

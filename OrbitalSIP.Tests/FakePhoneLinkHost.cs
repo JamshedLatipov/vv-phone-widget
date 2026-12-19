@@ -7,22 +7,41 @@ public sealed class FakePhoneLinkHost : IPhoneLinkHost
 {
     public RegistrationState Registration { get; set; } = RegistrationState.Registered;
     public bool HasCredentials { get; set; } = true;
-    public HostCall? CurrentCall { get; set; }
-    public string? CallerNumberForTransfer => CurrentCall?.Number;
+
+    private HostCall? _call;
+    /// <summary>A controlled race: runs once, right after the executor has read the current call and before it acts.</summary>
+    public Action? AfterNextRead;
+    public HostCall? CurrentCall
+    {
+        get
+        {
+            var c = _call;
+            var hook = AfterNextRead; AfterNextRead = null;
+            hook?.Invoke();
+            return c;
+        }
+        set => _call = value;
+    }
 
     public int Hangups, Holds, Mutes, Transfers, Dials;
     public bool? LastHold, LastMute;
+    public string? LastCallId;
     public (TransferTargetKindWire Kind, string Target)? LastTransfer;
     public string? LastDial;
-    public bool TransferResult = true, DialResult = true;
+    public HostOp TransferResult = HostOp.Ok;
+    public HostOp MuteResult = HostOp.Ok;
+    public bool DialResult = true;
     public Exception? TransferThrows;
 
-    public void Hangup() => Hangups++;
-    public void SetHold(bool on) { Holds++; LastHold = on; }
-    public void SetMuted(bool on) { Mutes++; LastMute = on; }
-    public Task<bool> TransferAsync(TransferTargetKindWire kind, string target, CancellationToken ct)
+    private bool Current(string callId) => _call is not null && _call.CallId == callId;
+
+    public HostOp Hangup(string callId) { if (!Current(callId)) return HostOp.NoActiveCall; Hangups++; LastCallId = callId; return HostOp.Ok; }
+    public HostOp SetHold(string callId, bool on) { if (!Current(callId)) return HostOp.NoActiveCall; Holds++; LastHold = on; LastCallId = callId; return HostOp.Ok; }
+    public HostOp SetMuted(string callId, bool on) { if (!Current(callId)) return HostOp.NoActiveCall; Mutes++; LastMute = on; LastCallId = callId; return MuteResult; }
+    public Task<HostOp> TransferAsync(string callId, TransferTargetKindWire kind, string target, CancellationToken ct)
     {
-        Transfers++; LastTransfer = (kind, target);
+        if (!Current(callId)) return Task.FromResult(HostOp.NoActiveCall);
+        Transfers++; LastTransfer = (kind, target); LastCallId = callId;
         if (TransferThrows is not null) throw TransferThrows;
         return Task.FromResult(TransferResult);
     }

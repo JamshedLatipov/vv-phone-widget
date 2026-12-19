@@ -177,17 +177,21 @@ namespace OrbitalSIP
 
             // What the CRM link may do on the UI side. A dial never raises the window over the operator's work.
             App.PhoneLinkUi = new Services.PhoneLink.PhoneLinkUi(
-                dialOnUi: number =>
+                dialOnUi: (number, ct) =>
                 {
                     var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                    if (ct.IsCancellationRequested) return Task.FromResult(false);
+                    var onCancel = ct.Register(() => tcs.TrySetResult(false));
                     Dispatcher.UIThread.Post(() =>
                     {
+                        // The UI thread may get here after the tab's deadline or after the CRM session ended: then nothing starts.
                         var s = App.SipService.CurrentSettings;
-                        if (string.IsNullOrEmpty(s.Username) || string.IsNullOrEmpty(s.Password) || App.SipService.State != CallState.Idle) { tcs.SetResult(false); return; }
-                        StartOutgoingCall(number);
-                        tcs.SetResult(true);
+                        if (ct.IsCancellationRequested || string.IsNullOrEmpty(s.Username) || string.IsNullOrEmpty(s.Password)
+                            || App.SipService.RegistrationStatus != RegistrationState.Registered || App.SipService.State != CallState.Idle)
+                        { tcs.TrySetResult(false); return; }
+                        _ = StartOutgoingCallForLinkAsync(number, tcs);
                     });
-                    return tcs.Task;
+                    return tcs.Task.ContinueWith(t => { onCancel.Dispose(); return t.Result; }, TaskScheduler.Default);
                 },
                 transfer: TransferForLinkAsync);
 
@@ -692,7 +696,20 @@ namespace OrbitalSIP
         }
 
         // ── Outgoing call ─────────────────────────────────────────────
+        /// <summary>The CRM dial: completes <paramref name="accepted"/> with whether the SIP layer took the call to start; never throws.</summary>
+        private async Task StartOutgoingCallForLinkAsync(string number, TaskCompletionSource<bool> accepted)
+        {
+            try { await StartOutgoingCallCoreAsync(number, ok => accepted.TrySetResult(ok)); }
+            catch (Exception ex) { AppLogger.Log("PhoneLink", $"dial failed ({ex.GetType().Name})"); accepted.TrySetResult(false); }
+        }
+
         private async void StartOutgoingCall(string number)
+        {
+            try { await StartOutgoingCallCoreAsync(number, null); }
+            catch (Exception ex) { AppLogger.Log("MainWindow", $"StartOutgoingCall threw: {ex.GetType().Name}: {ex.Message}"); }
+        }
+
+        private async Task StartOutgoingCallCoreAsync(string number, Action<bool>? onAccepted)
         {
             // HandleProtocolDial has always checked this; the dial pad never did. Holding
             // Enter in the number box autorepeats KeyDown, and every repeat rebuilt the call
@@ -702,6 +719,7 @@ namespace OrbitalSIP
             if (App.SipService.State != CallState.Idle)
             {
                 AppLogger.Log("MainWindow", $"Ignoring an outgoing call request while State={App.SipService.State}.");
+                onAccepted?.Invoke(false);
                 return;
             }
 
@@ -718,7 +736,7 @@ namespace OrbitalSIP
             // conversation. The name is what is left depending on the order, and it is worth
             // a line to keep: raising the event here rather than off CallStateChanged is what
             // puts the screen up without waiting for the network.
-            var call = App.SipService.CallAsync(number);
+            var call = App.SipService.CallAsync(number, onAccepted);
             Dispatch(new UiEvent.CallStarted());
             await call;
         }
@@ -865,17 +883,33 @@ namespace OrbitalSIP
         /// threw is a worse outcome than any transfer failure.
         /// </summary>
         /// <summary>The same routing as <see cref="RouteTransferAsync"/>, but the outcome goes back to the CRM tab instead of a toast.</summary>
-        private async Task<bool> TransferForLinkAsync(TransferRequest request, CancellationToken ct)
+        private async Task<bool?> TransferForLinkAsync(string callId, TransferRequest request, CancellationToken ct)
         {
-            var result = await _transferService.TransferAsync(request.Kind, request.Value, request.CallerNumber, ct);
-            switch (TransferOutcomePresenter.SelectAction(request.Kind, result.Outcome))
+            // Bound to the call the tab saw: checked before the lookup, cancelled the moment this call ends, checked again
+            // before anything is reported, and the REFER itself re-checks the id in the SIP lock.
+            var sip = App.SipService;
+            if (sip.ActiveCallId != callId) return null;
+            using var bound = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            void OnState(CallState s) { if (s == CallState.Idle || sip.ActiveCallId != callId) { try { bound.Cancel(); } catch (ObjectDisposedException) { } } }
+            sip.CallStateChanged += OnState;
+            try
             {
-                case TransferOutcomeAction.NotifySuccess: return true;
-                case TransferOutcomeAction.ReferFallback: return await App.SipService.BlindTransferAsync(request.Value);
-                default:
-                    AppLogger.Log("Transfer", $"Transfer from the CRM tab failed: {result.Error ?? "<empty>"}");
-                    return false;
+                if (sip.ActiveCallId != callId) return null;
+                var result = await _transferService.TransferAsync(request.Kind, request.Value, request.CallerNumber, bound.Token);
+                if (sip.ActiveCallId != callId) return null;     // the call changed under the lookup: whatever it found is not for this call
+                switch (TransferOutcomePresenter.SelectAction(request.Kind, result.Outcome))
+                {
+                    case TransferOutcomeAction.NotifySuccess: return true;
+                    case TransferOutcomeAction.ReferFallback:
+                        if (!await sip.BlindTransferAsync(request.Value, callId, bound.Token)) return sip.ActiveCallId == callId ? false : null;
+                        return true;
+                    default:
+                        AppLogger.Log("Transfer", $"Transfer from the CRM tab failed: outcome {result.Outcome}.");   // the CRM's error text stays out of the log
+                        return false;
+                }
             }
+            catch (OperationCanceledException) when (sip.ActiveCallId != callId) { return null; }
+            finally { sip.CallStateChanged -= OnState; }
         }
 
         private async Task RouteTransferAsync(TransferRequest request)

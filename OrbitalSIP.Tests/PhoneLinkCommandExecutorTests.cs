@@ -19,10 +19,10 @@ public class PhoneLinkCommandExecutorTests
     public async Task Hangup()
     {
         var (e, h) = Make();
-        Assert.Equal(AckCode.NoActiveCall, await Run(e, new HangupCommand("1")));
+        Assert.Equal(AckCode.NoActiveCall, await Run(e, new HangupCommand("1", "call-1")));
         Assert.Equal(0, h.Hangups);
         h.CurrentCall = FakePhoneLinkHost.Call(CallState.IncomingRinging);
-        Assert.Null(await Run(e, new HangupCommand("2")));
+        Assert.Null(await Run(e, new HangupCommand("2", "call-1")));
         Assert.Equal(1, h.Hangups);
     }
 
@@ -32,9 +32,9 @@ public class PhoneLinkCommandExecutorTests
     public async Task Hold_and_mute_need_an_answered_call(CallState state)
     {
         var (e, h) = Make(FakePhoneLinkHost.Call(state));
-        Assert.Equal(AckCode.NoActiveCall, await Run(e, new HoldCommand("1", true)));
-        Assert.Equal(AckCode.NoActiveCall, await Run(e, new MuteCommand("2", true)));
-        Assert.Equal(AckCode.NoActiveCall, await Run(e, new TransferCommand("3", "100", TransferTargetKindWire.Extension)));
+        Assert.Equal(AckCode.NoActiveCall, await Run(e, new HoldCommand("1", "call-1", true)));
+        Assert.Equal(AckCode.NoActiveCall, await Run(e, new MuteCommand("2", "call-1", true)));
+        Assert.Equal(AckCode.NoActiveCall, await Run(e, new TransferCommand("3", "call-1", "100", TransferTargetKindWire.Extension)));
         Assert.Equal(0, h.Holds + h.Mutes + h.Transfers);
     }
 
@@ -42,12 +42,12 @@ public class PhoneLinkCommandExecutorTests
     public async Task Hold_is_a_state_not_a_toggle()
     {
         var (e, h) = Make(FakePhoneLinkHost.Call(CallState.Active));
-        Assert.Null(await Run(e, new HoldCommand("1", true)));
+        Assert.Null(await Run(e, new HoldCommand("1", "call-1", true)));
         Assert.Equal((1, true), (h.Holds, h.LastHold));
         h.CurrentCall = FakePhoneLinkHost.Call(CallState.OnHold);
-        Assert.Null(await Run(e, new HoldCommand("2", true)));          // already on hold: no second call
+        Assert.Null(await Run(e, new HoldCommand("2", "call-1", true)));          // already on hold: no second call
         Assert.Equal(1, h.Holds);
-        Assert.Null(await Run(e, new HoldCommand("3", false)));
+        Assert.Null(await Run(e, new HoldCommand("3", "call-1", false)));
         Assert.Equal((2, false), (h.Holds, h.LastHold));
     }
 
@@ -55,12 +55,12 @@ public class PhoneLinkCommandExecutorTests
     public async Task Mute_is_a_state_not_a_toggle()
     {
         var (e, h) = Make(FakePhoneLinkHost.Call(CallState.Active, muted: false));
-        Assert.Null(await Run(e, new MuteCommand("1", true)));
+        Assert.Null(await Run(e, new MuteCommand("1", "call-1", true)));
         Assert.Equal((1, true), (h.Mutes, h.LastMute));
         h.CurrentCall = FakePhoneLinkHost.Call(CallState.Active, muted: true);
-        Assert.Null(await Run(e, new MuteCommand("2", true)));
+        Assert.Null(await Run(e, new MuteCommand("2", "call-1", true)));
         Assert.Equal(1, h.Mutes);
-        Assert.Null(await Run(e, new MuteCommand("3", false)));
+        Assert.Null(await Run(e, new MuteCommand("3", "call-1", false)));
         Assert.Equal(2, h.Mutes);
     }
 
@@ -68,15 +68,15 @@ public class PhoneLinkCommandExecutorTests
     public async Task Transfer_passes_kind_and_target_and_maps_failures()
     {
         var (e, h) = Make(FakePhoneLinkHost.Call(CallState.Active));
-        Assert.Null(await Run(e, new TransferCommand("1", "support", TransferTargetKindWire.Queue)));
+        Assert.Null(await Run(e, new TransferCommand("1", "call-1", "support", TransferTargetKindWire.Queue)));
         Assert.Equal((TransferTargetKindWire.Queue, "support"), h.LastTransfer);
-        h.TransferResult = false;
-        Assert.Equal(AckCode.Failed, await Run(e, new TransferCommand("2", "op-34", TransferTargetKindWire.Extension)));
+        h.TransferResult = HostOp.Failed;
+        Assert.Equal(AckCode.Failed, await Run(e, new TransferCommand("2", "call-1", "op-34", TransferTargetKindWire.Extension)));
         h.TransferThrows = new InvalidOperationException("boom");
-        Assert.Equal(AckCode.Failed, await Run(e, new TransferCommand("3", "op-34", TransferTargetKindWire.Extension)));
+        Assert.Equal(AckCode.Failed, await Run(e, new TransferCommand("3", "call-1", "op-34", TransferTargetKindWire.Extension)));
         h.CurrentCall = FakePhoneLinkHost.Call(CallState.OnHold);
-        h.TransferThrows = null; h.TransferResult = true;
-        Assert.Null(await Run(e, new TransferCommand("4", "op-34", TransferTargetKindWire.Extension)));
+        h.TransferThrows = null; h.TransferResult = HostOp.Ok;
+        Assert.Null(await Run(e, new TransferCommand("4", "call-1", "op-34", TransferTargetKindWire.Extension)));
     }
 
     [Theory]
@@ -143,5 +143,45 @@ public class PhoneLinkCommandExecutorTests
         h.Registration = RegistrationState.Registered;
         _now = _now.AddSeconds(3);
         Assert.Equal(AckCode.Busy, await Run(e, new DialCommand("5", "101")));
+    }
+
+    // ── review: a command is for one call, never for "whatever is current now" ──
+    [Fact]
+    public async Task A_command_for_another_call_is_no_active_call_and_does_nothing()
+    {
+        var (e, h) = Make(FakePhoneLinkHost.Call(CallState.Active, id: "B"));
+        Assert.Equal(AckCode.NoActiveCall, await Run(e, new HangupCommand("1", "A")));
+        Assert.Equal(AckCode.NoActiveCall, await Run(e, new HoldCommand("2", "A", true)));
+        Assert.Equal(AckCode.NoActiveCall, await Run(e, new MuteCommand("3", "A", true)));
+        Assert.Equal(AckCode.NoActiveCall, await Run(e, new TransferCommand("4", "A", "100", TransferTargetKindWire.Extension)));
+        Assert.Equal(0, h.Hangups + h.Holds + h.Mutes + h.Transfers);
+    }
+
+    [Fact]
+    public async Task The_call_may_change_between_the_check_and_the_action_the_host_still_refuses()
+    {
+        // A ends and B starts after the executor looked: the host re-checks the id with the SIP leg and refuses.
+        var (e, h) = Make(FakePhoneLinkHost.Call(CallState.Active, id: "A"));
+        h.AfterNextRead = () => h.CurrentCall = FakePhoneLinkHost.Call(CallState.Active, id: "B");
+        Assert.Equal(AckCode.NoActiveCall, await Run(e, new HangupCommand("1", "A")));
+        Assert.Equal(0, h.Hangups);
+
+        h.CurrentCall = FakePhoneLinkHost.Call(CallState.Active, id: "A");
+        h.AfterNextRead = () => h.CurrentCall = FakePhoneLinkHost.Call(CallState.Active, id: "B");
+        Assert.Equal(AckCode.NoActiveCall, await Run(e, new MuteCommand("2", "A", true)));
+        Assert.Equal(0, h.Mutes);
+
+        h.CurrentCall = FakePhoneLinkHost.Call(CallState.Active, id: "A");
+        h.AfterNextRead = () => h.CurrentCall = FakePhoneLinkHost.Call(CallState.Active, id: "B");
+        Assert.Equal(AckCode.NoActiveCall, await Run(e, new TransferCommand("3", "A", "100", TransferTargetKindWire.Extension)));
+        Assert.Equal(0, h.Transfers);
+    }
+
+    [Fact]
+    public async Task A_device_that_refuses_the_mute_is_reported_failed()
+    {
+        var (e, h) = Make(FakePhoneLinkHost.Call(CallState.Active));
+        h.MuteResult = HostOp.Failed;
+        Assert.Equal(AckCode.Failed, await Run(e, new MuteCommand("1", "call-1", true)));
     }
 }

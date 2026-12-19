@@ -48,10 +48,12 @@ public abstract record ClientFrame;
 public sealed record AuthFrame(string Token) : ClientFrame;
 public sealed record PingFrame(long T) : ClientFrame;
 public abstract record CommandFrame(string Id) : ClientFrame;
-public sealed record HangupCommand(string Id) : CommandFrame(Id);
-public sealed record HoldCommand(string Id, bool On) : CommandFrame(Id);
-public sealed record MuteCommand(string Id, bool On) : CommandFrame(Id);
-public sealed record TransferCommand(string Id, string Target, TransferTargetKindWire Kind) : CommandFrame(Id);
+/// <summary>Команды управления звонком несут callId того звонка, который вкладка видела в `state` (1–64 символа): чужому звонку команда не достаётся.</summary>
+public abstract record CallCommandFrame(string Id, string CallId) : CommandFrame(Id);
+public sealed record HangupCommand(string Id, string CallId) : CallCommandFrame(Id, CallId);
+public sealed record HoldCommand(string Id, string CallId, bool On) : CallCommandFrame(Id, CallId);
+public sealed record MuteCommand(string Id, string CallId, bool On) : CallCommandFrame(Id, CallId);
+public sealed record TransferCommand(string Id, string CallId, string Target, TransferTargetKindWire Kind) : CallCommandFrame(Id, CallId);
 public sealed record DialCommand(string Id, string Number) : CommandFrame(Id);
 
 public enum PhoneLinkParseError { Malformed, UnknownCommand, BadArgs }
@@ -134,18 +136,19 @@ public static class PhoneLinkProtocol
             || !TryString(root, "id", out var id) || !PhoneLinkRules.IsCommandId(id))
         { failure = new(PhoneLinkParseError.Malformed, null); return false; }
 
+        var hasCallId = TryString(root, "callId", out var callId) && callId.Length is >= 1 and <= 64;
         switch (type)
         {
-            case "cmd.hangup": frame = new HangupCommand(id); return true;
-            case "cmd.hold" when TryBool(root, "on", out var h): frame = new HoldCommand(id, h); return true;
-            case "cmd.mute" when TryBool(root, "on", out var m): frame = new MuteCommand(id, m); return true;
+            case "cmd.hangup" when hasCallId: frame = new HangupCommand(id, callId); return true;
+            case "cmd.hold" when hasCallId && TryBool(root, "on", out var h): frame = new HoldCommand(id, callId, h); return true;
+            case "cmd.mute" when hasCallId && TryBool(root, "on", out var m): frame = new MuteCommand(id, callId, m); return true;
             case "cmd.transfer"
-                when TryString(root, "target", out var target) && PhoneLinkRules.IsTransferTarget(target)
+                when hasCallId && TryString(root, "target", out var target) && PhoneLinkRules.IsTransferTarget(target)
                      && TryString(root, "targetKind", out var kind) && (kind == "extension" || kind == "queue"):
-                frame = new TransferCommand(id, target, kind == "queue" ? TransferTargetKindWire.Queue : TransferTargetKindWire.Extension);
+                frame = new TransferCommand(id, callId, target, kind == "queue" ? TransferTargetKindWire.Queue : TransferTargetKindWire.Extension);
                 return true;
             case "cmd.dial" when TryString(root, "number", out var number): frame = new DialCommand(id, number); return true;
-            case "cmd.hold" or "cmd.mute" or "cmd.transfer" or "cmd.dial":
+            case "cmd.hangup" or "cmd.hold" or "cmd.mute" or "cmd.transfer" or "cmd.dial":
                 failure = new(PhoneLinkParseError.BadArgs, id); return false;
             default:
                 failure = new(PhoneLinkParseError.UnknownCommand, id); return false;

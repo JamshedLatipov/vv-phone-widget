@@ -23,6 +23,8 @@ public sealed class PhoneLinkSession
     private Task _writer = Task.CompletedTask;
     private bool _authenticated;
     private int _closed;
+    /// <summary>Completed by the writer once `auth_ok` has really left (true) or failed to (false): commands are read only after that.</summary>
+    private readonly TaskCompletionSource<bool> _authOkSent = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     public PhoneLinkSession(WebSocket ws, PhoneLinkServer server, PhoneLinkServerOptions o,
         IPhoneLinkTokenVerifier verifier, IPhoneLinkCommandSink sink, Action<string> log)
@@ -63,13 +65,21 @@ public sealed class PhoneLinkSession
                 {
                     if (!_authenticated || failure!.Kind == PhoneLinkParseError.Malformed || failure.Id is null)
                     { await CloseAsync(PhoneLinkConstants.CloseBadFrame).ConfigureAwait(false); return; }
-                    Enqueue(new AckFrame(failure.Id, failure.Kind == PhoneLinkParseError.BadArgs ? AckCode.BadArgs : AckCode.Unsupported));
+                    // Same rule as for a good command: an id answers once, whatever the first answer was.
+                    if (_seen.TryGetValue(failure.Id, out var prior)) { Enqueue(new AckFrame(failure.Id, prior)); continue; }
+                    var refusal = failure.Kind == PhoneLinkParseError.BadArgs ? AckCode.BadArgs : AckCode.Unsupported;
+                    Remember(failure.Id, refusal);
+                    Enqueue(new AckFrame(failure.Id, refusal));
                     continue;
                 }
                 if (!_authenticated)
                 {
                     if (frame is not AuthFrame auth) { await CloseAsync(PhoneLinkConstants.CloseBadFrame).ConfigureAwait(false); return; }   // команда и ping до auth_ok — 4005
                     if (!await AuthenticateAsync(auth.Token).ConfigureAwait(false)) return;
+                    // No command is read before `auth_ok` is on the wire: a command acted on without the tab ever seeing
+                    // the confirmation would be an action nobody can account for.
+                    var sent = await Task.WhenAny(_authOkSent.Task, Task.Delay(_o.SendTimeout + TimeSpan.FromSeconds(1), _cts.Token)).ConfigureAwait(false);
+                    if (sent != _authOkSent.Task || !_authOkSent.Task.Result) { Abort(); return; }
                     _authenticated = true;
                     onAuthenticatedOrDone();
                     continue;
@@ -83,7 +93,13 @@ public sealed class PhoneLinkSession
         {
             onAuthenticatedOrDone();
             _server.Remove(this);
+            // However the session ends (a network drop included) the writer is told there is nothing more and given a
+            // moment to finish; a writer parked on an empty queue would otherwise outlive the connection.
+            Interlocked.Exchange(ref _closed, 1);
+            _out.Writer.TryComplete();
+            try { await Task.WhenAny(_writer, Task.Delay(500)).ConfigureAwait(false); } catch (Exception) { }
             _cts.Cancel();
+            _cts.Dispose();
         }
     }
 
@@ -112,6 +128,7 @@ public sealed class PhoneLinkSession
             await CloseAsync(PhoneLinkConstants.CloseAuthFailed).ConfigureAwait(false);
             return false;
         }
+        _server.RefundVerifyBudget();
         // принять, поставить `auth_ok` и чистый начальный снимок — всё под одним замком сервера (порядок кадров и seq)
         if (!_server.TryAdmit(this, result.Confirm)) { await CloseAsync(PhoneLinkConstants.CloseTooManyTabs).ConfigureAwait(false); return false; }   // auth_ok не отдаётся
         return true;
@@ -190,16 +207,18 @@ public sealed class PhoneLinkSession
             {
                 using var t = new CancellationTokenSource(_o.SendTimeout);          // на каждый кадр — 2 с
                 try { await _ws.SendAsync(Encoding.UTF8.GetBytes(PhoneLinkProtocol.Serialize(frame)), WebSocketMessageType.Text, true, t.Token).ConfigureAwait(false); }
-                catch (Exception) { Abort(); return; }
+                catch (Exception) { _authOkSent.TrySetResult(false); Abort(); return; }
+                if (frame is AuthOkFrame) _authOkSent.TrySetResult(true);
             }
         }
-        catch (Exception) { Abort(); }
+        catch (Exception) { _authOkSent.TrySetResult(false); Abort(); }
+        finally { _authOkSent.TrySetResult(false); }
     }
 
     private void Abort()
     {
         try { _ws.Abort(); } catch (Exception) { }
-        _cts.Cancel();
+        try { _cts.Cancel(); } catch (ObjectDisposedException) { }
     }
 
     /// <summary>Дописывает очередь, затем закрывает кадром Close с кодом (≤ 1 с); пустой текст закрытия. Идемпотентно.</summary>
