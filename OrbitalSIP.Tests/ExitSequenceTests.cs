@@ -14,7 +14,7 @@ public class ExitSequenceTests
         var clock = Stopwatch.StartNew();
 
         ExitSequence.Run(TimeSpan.FromMilliseconds(1500), () => never.Task, () => aborted = true,
-            () => never.Task.Wait(), j => logJoin = j, lines.Add);
+            () => Thread.Sleep(Timeout.Infinite), j => logJoin = j, lines.Add);
 
         Assert.InRange(clock.ElapsedMilliseconds, 1000, 1800);        // 1.5 s in all, not the sum of three waits
         Assert.True(aborted);                                          // the link's sockets were taken down
