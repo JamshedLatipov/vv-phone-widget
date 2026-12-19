@@ -11,12 +11,17 @@ public sealed record Dial(string Number) : PipeCommand;
 /// <summary>The one-instance pipe: a second launch hands a number (or OPEN) to the running copy of the same user.</summary>
 public static class TelPipe
 {
-    public static string NameFor(string sid) => "OrbitalSIP_TelPipe_" + sid;
+    /// <summary>
+    /// The user AND the Windows session: the single-instance mutex is per session, so two RDP sessions of one user each
+    /// run their own copy, and a pipe named by the user alone would send session 2's `tel:`/OPEN to session 1.
+    /// </summary>
+    public static string NameFor(string sid, int sessionId) => $"OrbitalSIP_TelPipe_{sid}_s{sessionId}";
 
     public static string CurrentName()
     {
-        try { return NameFor(WindowsIdentity.GetCurrent().User!.Value); }
-        catch (Exception) { return NameFor(new string(Environment.UserName.Where(char.IsAsciiLetterOrDigit).ToArray())); }
+        var session = System.Diagnostics.Process.GetCurrentProcess().SessionId;
+        try { return NameFor(WindowsIdentity.GetCurrent().User!.Value, session); }
+        catch (Exception) { return NameFor(new string(Environment.UserName.Where(char.IsAsciiLetterOrDigit).ToArray()), session); }
     }
 
     /// <summary>Keeps only dial-relevant characters from a raw URI body (tel:/callto:/sip:, and whatever a pipe line carries).</summary>

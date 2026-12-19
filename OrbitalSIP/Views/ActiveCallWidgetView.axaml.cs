@@ -52,6 +52,9 @@ namespace OrbitalSIP.Views
 
         public void SetStatus(bool isOnHold)
         {
+            // A hold taken or released from elsewhere (a CRM tab, a hotkey, the service itself) must reach the button too:
+            // a stale _onHold made the next click repeat the old hold instead of resuming.
+            if (HoldSync.Decide(_onHold, isOnHold) is { } next) { _onHold = next; UpdateHoldUI(); }
             var statusText = this.FindControl<TextBlock>("StatusText");
             if (statusText != null) statusText.Text = isOnHold ? Services.I18nService.Instance.Get("OnHold") : Services.I18nService.Instance.Get("ActiveCall");
         }

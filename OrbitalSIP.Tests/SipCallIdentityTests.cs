@@ -69,7 +69,7 @@ public class SipCallIdentityTests
     }
 
     [Fact]
-    public void Commands_naming_another_call_change_nothing()
+    public async Task Commands_naming_another_call_change_nothing()
     {
         var sip = new SipService();
         try
@@ -78,13 +78,13 @@ public class SipCallIdentityTests
             Assert.False(sip.SetHold(true, "not-the-call"));
             Assert.False(sip.SetMuted(true, "not-the-call"));
             Assert.False(sip.IsMuted);
-            Assert.False(sip.BlindTransferAsync("100", "not-the-call").GetAwaiter().GetResult());
+            Assert.False(await sip.BlindTransferAsync("100", "not-the-call"));
         }
         finally { sip.Dispose(); }
     }
 
     [Fact]
-    public void Two_callers_never_leave_the_flag_and_the_microphone_disagreeing()
+    public async Task Two_callers_never_leave_the_flag_and_the_microphone_disagreeing()
     {
         // The window un-mutes (the device is slow to resume) while a CRM tab mutes. Before the gate the second saw the
         // device "still paused", skipped the pause, and the first then resumed it: flag muted, microphone live.
@@ -100,9 +100,9 @@ public class SipCallIdentityTests
             var window = Task.Run(() => sip.SetMuted(false));
             Assert.True(capture.ResumeEntered.Wait(5000));                // the window is inside the slow Resume
             var crm = Task.Run(() => sip.SetMuted(true));
-            Assert.False(crm.Wait(300));                                  // the CRM waits for its turn
+            Assert.NotEqual(crm, await Task.WhenAny(crm, Task.Delay(300)));                                  // the CRM waits for its turn
             capture.ResumeMayFinish.Set();
-            Assert.True(Task.WhenAll(window, crm).Wait(5000));
+            await Task.WhenAll(window, crm).WaitAsync(TimeSpan.FromSeconds(5));
 
             Assert.True(sip.IsMuted);
             Assert.False(capture.Recording);                              // flag and device agree: muted

@@ -7,15 +7,17 @@ namespace OrbitalSIP.Tests;
 
 public class TelPipeTests
 {
-    private static string UniqueName() => TelPipe.NameFor("test" + Guid.NewGuid().ToString("N"));
+    private static string UniqueName() => TelPipe.NameFor("test" + Guid.NewGuid().ToString("N"), 1);
 
     [Fact]
     public void Name_has_the_sid_and_the_current_name_is_per_user()
     {
-        Assert.Equal("OrbitalSIP_TelPipe_S-1-5-21-1", TelPipe.NameFor("S-1-5-21-1"));
+        Assert.Equal("OrbitalSIP_TelPipe_S-1-5-21-1_s2", TelPipe.NameFor("S-1-5-21-1", 2));
+        Assert.NotEqual(TelPipe.NameFor("S-1-5-21-1", 2), TelPipe.NameFor("S-1-5-21-1", 3));    // two RDP sessions of one user do not share a pipe
         var current = TelPipe.CurrentName();
         Assert.StartsWith("OrbitalSIP_TelPipe_", current);
         Assert.True(current.Length > "OrbitalSIP_TelPipe_".Length);
+        Assert.EndsWith("_s" + System.Diagnostics.Process.GetCurrentProcess().SessionId, current);
     }
 
     [Theory]

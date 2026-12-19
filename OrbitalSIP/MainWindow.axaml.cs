@@ -184,12 +184,17 @@ namespace OrbitalSIP
                     var onCancel = ct.Register(() => tcs.TrySetResult(false));
                     Dispatcher.UIThread.Post(() =>
                     {
-                        // The UI thread may get here after the tab's deadline or after the CRM session ended: then nothing starts.
-                        var s = App.SipService.CurrentSettings;
-                        if (ct.IsCancellationRequested || string.IsNullOrEmpty(s.Username) || string.IsNullOrEmpty(s.Password)
-                            || App.SipService.RegistrationStatus != RegistrationState.Registered || App.SipService.State != CallState.Idle)
-                        { tcs.TrySetResult(false); return; }
-                        _ = StartOutgoingCallForLinkAsync(number, tcs);
+                        // An exception on the UI thread would end the app in the middle of a call: this one never leaves.
+                        try
+                        {
+                            // The UI thread may get here after the tab's deadline or after the CRM session ended: then nothing starts.
+                            var s = App.SipService.CurrentSettings;
+                            if (ct.IsCancellationRequested || string.IsNullOrEmpty(s.Username) || string.IsNullOrEmpty(s.Password)
+                                || App.SipService.RegistrationStatus != RegistrationState.Registered || App.SipService.State != CallState.Idle)
+                            { tcs.TrySetResult(false); return; }
+                            _ = StartOutgoingCallForLinkAsync(number, tcs);
+                        }
+                        catch (Exception ex) { AppLogger.Log("PhoneLink", $"dial on UI failed ({ex.GetType().Name})"); tcs.TrySetResult(false); }
                     });
                     return tcs.Task.ContinueWith(t => { onCancel.Dispose(); return t.Result; }, TaskScheduler.Default);
                 },
@@ -202,7 +207,8 @@ namespace OrbitalSIP
 
         private void OnOpenRequested() => Dispatcher.UIThread.Post(() =>
         {
-            if (!IsVisible) Show();
+            // ShowFromTray also brings back the child windows HideToTray hid; a bare Show() left them hidden.
+            if (!IsVisible) ShowFromTray();
             if (WindowState == WindowState.Minimized) WindowState = WindowState.Normal;
             Activate();
         });
