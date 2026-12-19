@@ -43,6 +43,7 @@ namespace OrbitalSIP.Views
             App.SipService.RegistrationError -= OnRegistrationError;
             if (_updateAvailableHandler != null)
                 App.Updater.UpdateAvailable -= _updateAvailableHandler;
+            _aboutTimer?.Stop();
 
             base.OnDetachedFromVisualTree(e);
         }
@@ -69,6 +70,13 @@ namespace OrbitalSIP.Views
             App.SipService.RegistrationError -= OnRegistrationError;
             App.SipService.RegistrationError += OnRegistrationError;
 
+            // About: refreshed every 2 s while this screen is on show (the tab count changes by itself).
+            RefreshAbout();
+            _aboutTimer ??= new DispatcherTimer { Interval = System.TimeSpan.FromSeconds(2) };
+            _aboutTimer.Tick -= OnAboutTick;
+            _aboutTimer.Tick += OnAboutTick;
+            _aboutTimer.Start();
+
             if (_updateAvailableHandler != null)
             {
                 App.Updater.UpdateAvailable -= _updateAvailableHandler;
@@ -78,6 +86,29 @@ namespace OrbitalSIP.Views
 
         /// <summary>Kept in a field so the closure below can be unsubscribed by identity.</summary>
         private System.Action? _updateAvailableHandler;
+
+        private DispatcherTimer? _aboutTimer;
+        private void OnAboutTick(object? sender, System.EventArgs e) => RefreshAbout();
+
+        private void RefreshAbout()
+        {
+            var settings = App.SipService.CurrentSettings;
+            var link = App.PhoneLink;
+            var info = AboutInfo.Build(UpdateService.CurrentVersion.ToString(), settings.BackendUrl,
+                link?.Status ?? Services.PhoneLink.PhoneLinkStatus.NotStarted, link?.Port, link?.TabCount ?? 0,
+                settings.LinkEnabled, Services.PhoneLink.PhoneLinkRules.ParsePortRange(settings.LinkPortRange));
+
+            var version = this.FindControl<TextBlock>("AboutVersionLabel");
+            var linkLabel = this.FindControl<TextBlock>("AboutLinkLabel");
+            var tabs = this.FindControl<TextBlock>("AboutTabsLabel");
+            var box = this.FindControl<Border>("AboutInsecureBox");
+            var warning = this.FindControl<TextBlock>("AboutInsecureText");
+            if (version != null) version.Text = info.Version;
+            if (linkLabel != null) linkLabel.Text = info.LinkText;
+            if (tabs != null) { tabs.Text = info.TabsText ?? ""; tabs.IsVisible = info.TabsText != null; }
+            if (box != null) box.IsVisible = info.ShowInsecureWarning;
+            if (warning != null) warning.Text = info.InsecureText;
+        }
 
         private void OnRegistrationError(string reason)
         {

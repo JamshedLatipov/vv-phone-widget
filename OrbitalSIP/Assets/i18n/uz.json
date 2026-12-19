@@ -218,5 +218,15 @@
   "Tasks": "Vazifalar",
   "Settings": "Sozlamalar",
   "Back": "Orqaga",
-  "DialBlockedDuringCall": "Suhbat davom etmoqda — avval uni yakunlang"
+  "DialBlockedDuringCall": "Suhbat davom etmoqda — avval uni yakunlang",
+  "AboutTitle": "Dastur haqida",
+  "AboutVersion": "Versiya: {0}",
+  "AboutLinkRunning": "CRM bilan aloqa: ishlayapti, port {0}",
+  "AboutLinkTabs": "Ulangan sahifalar: {0}",
+  "AboutLinkNotStarted": "CRM bilan aloqa: ishga tushirilmagan",
+  "AboutLinkWaitingCrm": "CRM bilan aloqa: CRM kutilmoqda",
+  "AboutLinkNoOrigin": "CRM bilan aloqa: CRM manzili yoʻq — administratorga murojaat qiling",
+  "AboutLinkNoFreePort": "CRM bilan aloqa: boʻsh port yoʻq — ortiqcha dasturni yoping yoki LinkPortRange oraligʻini oʻzgartiring (hozir {0}–{1})",
+  "AboutLinkDisabled": "CRM bilan aloqa: dastur sozlamalarida oʻchirilgan",
+  "AboutInsecureWarning": "Server manzili shifrlashsiz (http://) kiritilgan. Parol va kalitlar ochiq uzatiladi. Administratorga murojaat qiling."
 }

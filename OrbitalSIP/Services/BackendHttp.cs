@@ -66,6 +66,13 @@ public static class BackendHttp
         backendUrl.TrimStart().StartsWith("http://", StringComparison.OrdinalIgnoreCase);
 
     /// <summary>
+    /// The "About" warning: plain HTTP to a real host. A loopback address is not a network, so it does not warn here;
+    /// <see cref="IsInsecure"/> itself (and the log line it drives) is unchanged.
+    /// </summary>
+    public static bool IsInsecureForOperator(string? backendUrl) =>
+        IsInsecure(backendUrl) && Uri.TryCreate(backendUrl!.Trim(), UriKind.Absolute, out var uri) && !uri.IsLoopback;
+
+    /// <summary>
     /// Records, once per run, that everything this pool carries — the login POST, the
     /// SIP password from /api/auth/sip-credentials, the bearer token on every later
     /// request, and caller PII — is travelling in cleartext. Nothing the client can do
