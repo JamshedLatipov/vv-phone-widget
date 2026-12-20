@@ -1,9 +1,10 @@
-using System;
+﻿using System;
 using System.Threading.Tasks;
 using Avalonia;
 using Avalonia.Markup.Xaml;
 using Avalonia.Controls.ApplicationLifetimes;
 using OrbitalSIP.Services;
+using OrbitalSIP.Services.PhoneLink;
 
 namespace OrbitalSIP
 {
@@ -40,6 +41,69 @@ namespace OrbitalSIP
         /// dialer's stats panel, which used to fetch the same URL on a timer of its own.</summary>
         public static readonly NavBadgeService      NavBadges     = new NavBadgeService();
 
+        /// <summary>The link to CRM browser tabs (PhoneLink). Null until the first sign-in.</summary>
+        public static PhoneLinkService? PhoneLink { get; private set; }
+        /// <summary>Set by MainWindow: what the link may do on the UI thread (dial, transfer).</summary>
+        public static PhoneLinkUi? PhoneLinkUi { get; set; }
+        private static readonly object PhoneLinkGate = new();
+
+        /// <summary>Builds the link on first use (the token and URL are read lazily on every request) and starts it.</summary>
+        public static void StartPhoneLink()
+        {
+            PhoneLinkService link;
+            lock (PhoneLinkGate)
+            {
+                PhoneLink ??= new PhoneLinkService(
+                    new PhoneLinkRegistrar(BackendHttp.CreateClient(TimeSpan.FromSeconds(5)),
+                        () => SipService.CurrentSettings.AccessToken, () => SipService.CurrentSettings.BackendUrl),
+                    new SipPhoneLinkHost(SipService,
+                        (callId, request, ct) => PhoneLinkUi is { } ui ? ui.Transfer(callId, request, ct) : Task.FromResult<bool?>(false),
+                        (number, ct) => PhoneLinkUi is { } ui ? ui.DialOnUi(number, ct) : Task.FromResult(false),
+                        () => !string.IsNullOrEmpty(SipService.CurrentSettings.Username) && !string.IsNullOrEmpty(SipService.CurrentSettings.Password)),
+                    UpdateService.CurrentVersion.ToString(3),
+                    number => ScriptService.GetChannelUniqueIdAsync(number, notifyErrors: false),
+                    budget => SipService.UnregisterAsync(budget),
+                    () => SipService.CurrentSettings.LinkEnabled,
+                    () => PhoneLinkRules.ParsePortRange(SipService.CurrentSettings.LinkPortRange),
+                    PhoneLinkTimings.Default);
+                link = PhoneLink;
+            }
+            link.Start();
+        }
+
+        private static int _exitStarted;
+
+        /// <summary>
+        /// The whole exit under ONE 3 s budget (link stop, disposals, log), however many paths reach it (the in-app button,
+        /// the tray, ProcessExit): the first one runs it, the others return. Not on the UI thread's continuations: the link's
+        /// stop does not capture a context, so it works while this thread blocks.
+        /// </summary>
+        public static void RunExitOnce()
+        {
+            if (Interlocked.Exchange(ref _exitStarted, 1) != 0) return;
+            static void Safe(Action a) { try { a(); } catch (Exception ex) { AppLogger.Log("Exit", $"dispose failed ({ex.GetType().Name})"); } }
+            ExitSequence.Run(
+                TimeSpan.FromSeconds(3),
+                () => PhoneLink?.StopAsync(PhoneLinkConstants.CloseLoggedOut) ?? Task.CompletedTask,
+                () => PhoneLink?.AbortNow(),
+                () =>
+                {
+                    Safe(App.NavBadges.Dispose);
+                    Safe(App.Updater.Dispose);
+                    Safe(App.GlobalHotkeys.Stop);
+                    Safe(SoundService.Dispose);
+                    Safe(SipService.Dispose);
+                    Safe(ScriptService.Dispose);
+                    Safe(LeadService.Dispose);
+                    Safe(TaskService.Dispose);
+                    Safe(CallInfoService.Dispose);
+                    Safe(FlowsService.Dispose);
+                    Safe(SmsService.Dispose);
+                },
+                join => AppLogger.Shutdown(join),            // last, so everything above still gets logged
+                line => AppLogger.Log("Exit", line));
+        }
+
         public override void Initialize()
         {
             AvaloniaXamlLoader.Load(this);
@@ -51,6 +115,19 @@ namespace OrbitalSIP
             var initI18n = Services.I18nService.Instance;
             initI18n.LoadLanguage(startupSettings.Language);
             BackendHttp.WarnIfInsecure(startupSettings.BackendUrl);
+
+            BackendAuth.SessionReady += () => StartPhoneLink();
+            // Session ended: the CRM link goes (tabs, listener), the SIP registration does NOT (it is withdrawn only on exit or
+            // an explicit sign-out, exactly as before the link existed). The task is observed: it cannot take the app down mid-call.
+            BackendAuth.SessionExpired += () => _ = Task.Run(async () =>
+            {
+                try { if (PhoneLink is { } l) await l.StopAsync(PhoneLinkConstants.CloseLoggedOut, PhoneLinkStopMode.SessionEnded).ConfigureAwait(false); }
+                catch (Exception ex) { AppLogger.Log("PhoneLink", $"stop on session end failed ({ex.GetType().Name})"); }
+            });
+            SipService.CallStateChanged += _ => PhoneLink?.NotifyChanged();
+            SipService.RegistrationStatusChanged += _ => PhoneLink?.NotifyChanged();
+            SipService.MuteChanged += () => PhoneLink?.NotifyChanged();
+            AppDomain.CurrentDomain.ProcessExit += (_, __) => RunExitOnce();
 
             if (ApplicationLifetime is IClassicDesktopStyleApplicationLifetime desktop)
             {
@@ -78,24 +155,8 @@ namespace OrbitalSIP
                 // can't be opened (the waveInOpen failure that caused one-way audio).
                 AudioDeviceCheck.RunInBackground();
 
-                desktop.Exit += (_, __) =>
-                {
-                    // Also stopped by MainWindow.ShutdownApp, but that is the in-app exit
-                    // button only: the tray menu's Exit calls desktop.Shutdown() directly,
-                    // and this handler is the one path both of them go through.
-                    App.NavBadges.Dispose();
-                    App.Updater.Dispose();
-                    App.GlobalHotkeys.Stop();
-                    SoundService.Dispose();
-                    SipService.Dispose();
-                    ScriptService.Dispose();
-                    LeadService.Dispose();
-                    TaskService.Dispose();
-                    CallInfoService.Dispose();
-                    FlowsService.Dispose();
-                    SmsService.Dispose();
-                    AppLogger.Shutdown();   // last, so everything above still gets logged
-                };
+                // The one path the in-app exit button and the tray's Exit both go through.
+                desktop.Exit += (_, __) => RunExitOnce();
             }
 
             base.OnFrameworkInitializationCompleted();

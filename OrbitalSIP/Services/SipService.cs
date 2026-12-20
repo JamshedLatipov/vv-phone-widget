@@ -30,6 +30,7 @@ namespace OrbitalSIP.Services
         private SIPServerUserAgent?          _pendingUas;
         private VoIPMediaSession?            _mediaSession;
         private GainAudioEndPoint?           _audioEndPoint;
+        private ICaptureControl?             _capture;
         private SipSettings                  _settings = new();
 
         /// <summary>
@@ -47,6 +48,33 @@ namespace OrbitalSIP.Services
         public CallState State => _state;
         public DateTime? ActiveCallStartedAt  { get; private set; }
         public string    ActiveCallerId     { get; private set; } = "";
+        public enum ActiveCallDirectionKind { None, Outbound, Inbound }
+        public ActiveCallDirectionKind ActiveCallDirection { get; private set; }
+        /// <summary>Start of the call attempt (ringback or ringing), unlike <see cref="ActiveCallStartedAt"/>, which is the moment of answer.</summary>
+        public DateTime? ActiveCallRingingAt { get; private set; }
+
+        /// <summary>
+        /// Identity of the current call: set in the same lock that claims Idle and cleared in the same lock that
+        /// returns to Idle, so "this call" means one thing from the claim to the teardown. Commands from a CRM tab
+        /// carry it; a command for a call that has already ended can never reach the next one.
+        /// </summary>
+        public string? ActiveCallId { get; private set; }
+
+        /// <summary>One consistent read of the call (under the SIP lock), for the CRM link.</summary>
+        public sealed record CallSnapshot(string CallId, CallState State, ActiveCallDirectionKind Direction, string CallerId,
+            DateTime? RingingAt, DateTime? AnsweredAt, bool Muted);
+
+        public CallSnapshot? GetCallSnapshot()
+        {
+            lock (_lock)
+            {
+                if (_state == CallState.Idle || ActiveCallId is null) return null;
+                return new CallSnapshot(ActiveCallId, _state, ActiveCallDirection, ActiveCallerId, ActiveCallRingingAt, ActiveCallStartedAt, IsMuted);
+            }
+        }
+
+        /// <summary>Serialises everything that touches the microphone: window, compact window, hotkeys and CRM all go through here.</summary>
+        private readonly object _audioGate = new();
         public SipSettings CurrentSettings => _settings;
 
         // ── Events ────────────────────────────────────────────────────
@@ -56,6 +84,8 @@ namespace OrbitalSIP.Services
         /// <summary>Fired on the SIPSorcery thread — dispatch to UI before touching controls</summary>
         public event Action<string>? IncomingCallReceived;   // arg = caller ID
         public event Action<CallState>? CallStateChanged;
+        /// <summary>Raised when <see cref="IsMuted"/> actually changes (also on the reset at call end); may run on any thread.</summary>
+        public event Action? MuteChanged;
 
         public SipService()
         {
@@ -212,21 +242,32 @@ namespace OrbitalSIP.Services
         }
 
         // ── Outbound call ─────────────────────────────────────────────
-        public async Task<bool> CallAsync(string destination)
+        public Task<bool> CallAsync(string destination) => CallAsync(destination, null);
+
+        /// <param name="onAccepted">Raised once, right after the claim of Idle (true) or when the call is refused up front (false): the CRM link acknowledges a dial only when the SIP layer took it.</param>
+        public async Task<bool> CallAsync(string destination, Action<bool>? onAccepted)
         {
             // Claim Idle -> Ringing inside the lock. The old code tested State here and
             // assigned it a dozen lines later without any lock, so an INVITE arriving in
             // that window passed its own `State == Idle` test and overwrote _activeCall —
             // two calls sharing one field. Claiming up front means the INVITE handler
             // sees Ringing and declines to set up a second leg.
-            SIPTransport transport;
+            SIPTransport? claimedTransport = null;
             lock (_lock)
             {
-                if (_state != CallState.Idle || _transport == null) return false;
-                transport      = _transport;
-                _state         = CallState.Ringing;
-                ActiveCallerId = destination;
+                if (_state == CallState.Idle && _transport != null)
+                {
+                    claimedTransport    = _transport;
+                    _state              = CallState.Ringing;
+                    ActiveCallerId      = destination;
+                    ActiveCallDirection = ActiveCallDirectionKind.Outbound;
+                    ActiveCallRingingAt = DateTime.Now;
+                    ActiveCallId        = Guid.NewGuid().ToString();
+                }
             }
+            if (claimedTransport == null) { onAccepted?.Invoke(false); return false; }
+            var transport = claimedTransport;
+            onAccepted?.Invoke(true);
             AnnounceState(CallState.Ringing);
 
             var ua = new SIPUserAgent(transport, null);
@@ -319,6 +360,7 @@ namespace OrbitalSIP.Services
                 strandedUas = _pendingUas;
                 _pendingUas = null;
                 _state      = CallState.Idle;
+                ActiveCallId = null;
             }
 
             // Same debt as in OnCallEnded: an unanswered incoming leg dropped here has
@@ -400,7 +442,7 @@ namespace OrbitalSIP.Services
                 {
                     stateWhenSeen = _state;
                     claimed       = _state == CallState.Idle && _transport != null;
-                    if (claimed) _state = CallState.IncomingRinging;
+                    if (claimed) { _state = CallState.IncomingRinging; ActiveCallId = Guid.NewGuid().ToString(); }
                 }
 
                 if (!claimed)
@@ -438,7 +480,7 @@ namespace OrbitalSIP.Services
                     // IncomingRinging with no leg behind it and refuses every later call
                     // for the rest of the session.
                     Log($"Accepting the incoming INVITE threw: {ex}");
-                    lock (_lock) { _state = CallState.Idle; }
+                    lock (_lock) { _state = CallState.Idle; ActiveCallId = null; }
                     return Task.CompletedTask;
                 }
                 ua.ServerCallCancelled += (_, cancelReq) =>
@@ -490,6 +532,8 @@ namespace OrbitalSIP.Services
                         _activeCall = ua;
                         _pendingUas = uas;
                         ActiveCallerId = req.Header.From?.FromURI?.User ?? "Unknown";
+                        ActiveCallDirection = ActiveCallDirectionKind.Inbound;
+                        ActiveCallRingingAt = DateTime.Now;
                     }
                 }
 
@@ -611,12 +655,14 @@ namespace OrbitalSIP.Services
             RollbackToIdle();
         }
 
-        public void Hangup()
+        /// <param name="expectedCallId">When given, the hangup applies only if this is still the current call (checked in the same lock that picks the SIP leg); false — it is not.</param>
+        public bool Hangup(string? expectedCallId = null)
         {
             SIPUserAgent? ua;
             SIPServerUserAgent? uas;
             lock (_lock)
             {
+                if (expectedCallId != null && (_state == CallState.Idle || ActiveCallId != expectedCallId)) return false;
                 ua = _activeCall;
                 uas = _pendingUas;
             }
@@ -628,7 +674,7 @@ namespace OrbitalSIP.Services
                     Debug.WriteLine("[SipService] Hanging up active call.");
                     Log("Hangup requested for active call.");
                     ua.Hangup();
-                    return;
+                    return true;
                 }
                 else if (ua != null && (ua.IsCalling || ua.IsRinging))
                 {
@@ -659,6 +705,7 @@ namespace OrbitalSIP.Services
             }
 
             RollbackToIdle();
+            return true;
         }
 
         // ── In-call controls ──────────────────────────────────────────
@@ -686,24 +733,28 @@ namespace OrbitalSIP.Services
 
         // Tracks whether we have already called PauseAudio so we never call
         // ResumeAudio while still recording (which throws "Already recording").
+        // Read and written only under _audioGate.
         private bool _audioPaused = false;
 
-        private void ApplyAudioState()
+        /// <summary>Drives the capture device to <paramref name="muted"/>; true when the device is in that state afterwards. Call under <see cref="_audioGate"/>.</summary>
+        private bool ApplyAudioState(bool muted)
         {
-            if (_audioEndPoint == null) return;
+            var capture = _capture;
+            if (capture == null) return true;      // no call media: only the flag exists
 
             try
             {
-                if (IsMuted && !_audioPaused)
+                if (muted && !_audioPaused)
                 {
-                    _audioEndPoint.PauseAudio();
+                    capture.Pause();
                     _audioPaused = true;
                 }
-                else if (!IsMuted && _audioPaused)
+                else if (!muted && _audioPaused)
                 {
-                    _audioEndPoint.ResumeAudio();
+                    capture.Resume();
                     _audioPaused = false;
                 }
+                return true;
             }
             catch (Exception ex)
             {
@@ -711,26 +762,55 @@ namespace OrbitalSIP.Services
                 //  - InvalidOperationException: WaveInEvent "Already/Not recording"
                 //    (our _audioPaused tracking drifted) — benign.
                 //  - NAudio.MmException "InvalidParameter calling waveInOpen": the
-                //    capture device (microphone) can't be opened on this PC. This
-                //    previously escaped as an UnhandledException on the mute toggle
-                //    and killed the widget. Swallow it — the call stays up (no mic
-                //    audio), and the operator can fix the input device without a crash.
-                // _audioPaused is deliberately NOT updated here. It used to be set to
-                // IsMuted, which recorded the transition as achieved even though it had just
-                // thrown: after a failed ResumeAudio the `!IsMuted && _audioPaused` branch
-                // could never fire again, so the microphone stayed paused for the rest of the
-                // session while the interface showed the operator un-muted. Leaving the flag
-                // on its real value means the next toggle retries the operation that failed.
+                //    capture device (microphone) can't be opened on this PC.
+                // _audioPaused is deliberately NOT updated here: it keeps its real value, so the next toggle
+                // retries the operation that failed. IsMuted is not updated either (see SetMuted): the state
+                // shown to the operator and to the CRM is the state of the device, never a wish.
                 Log($"ApplyAudioState failed ({ex.GetType().Name}), leaving _audioPaused={_audioPaused}: {ex.Message}");
+                return false;
             }
         }
 
+        /// <summary>The microphone as the mute logic sees it; a seam so the interleaving of two callers can be reproduced in a test.</summary>
+        internal interface ICaptureControl { void Pause(); void Resume(); }
+
+        private sealed class GainCaptureControl : ICaptureControl
+        {
+            private readonly GainAudioEndPoint _e;
+            public GainCaptureControl(GainAudioEndPoint e) { _e = e; }
+            public void Pause() => _e.PauseAudio();
+            public void Resume() => _e.ResumeAudio();
+        }
+
+        internal void AttachCaptureForTest(ICaptureControl capture) { lock (_audioGate) lock (_lock) { _capture = capture; } }
+
         public bool IsMuted { get; private set; }
 
-        public void SetMuted(bool muted)
+        /// <summary>
+        /// Mutes or unmutes. Everything that touches the microphone is serialised on one gate, and
+        /// <see cref="IsMuted"/> changes only after the device has actually been driven there. The old order (flag
+        /// first, device second, outside any common lock) let a window click and a CRM command interleave so that the
+        /// flag said "muted" while the capture was running.
+        /// </summary>
+        /// <param name="expectedCallId">When given, applies only if this is still the current call; false — it is not.</param>
+        public bool SetMuted(bool muted, string? expectedCallId = null)
         {
-            IsMuted = muted;
-            ApplyAudioState();
+            bool raise;
+            lock (_audioGate)
+            {
+                if (expectedCallId != null)
+                {
+                    lock (_lock) { if (_state == CallState.Idle || ActiveCallId != expectedCallId) return false; }
+                }
+                var reached = ApplyAudioState(muted);
+                var was = IsMuted;
+                if (reached) IsMuted = muted;
+                // On a failed device operation the flag stays where the device is; the event still goes out so every
+                // view repaints from the real state instead of keeping the click it optimistically drew.
+                raise = !reached || was != IsMuted;
+            }
+            if (raise) MuteChanged?.Invoke();
+            return true;
         }
 
         public bool IsOnHold { get; private set; }
@@ -746,9 +826,9 @@ namespace OrbitalSIP.Services
         /// collapse/expand builds a new one) started from its field defaults, so they did
         /// not. Asking for a state instead means a disagreement costs at most a no-op.
         /// </summary>
-        public void SetHold(bool onHold) => ApplyHold(desired: onHold);
+        public bool SetHold(bool onHold, string? expectedCallId = null) => ApplyHold(desired: onHold, expectedCallId);
 
-        private void ApplyHold(bool? desired)
+        private bool ApplyHold(bool? desired, string? expectedCallId = null)
         {
             SIPUserAgent? ua;
             CallState from, to;
@@ -756,8 +836,9 @@ namespace OrbitalSIP.Services
 
             lock (_lock)
             {
+                if (expectedCallId != null && (_state == CallState.Idle || ActiveCallId != expectedCallId)) return false;
                 ua = _activeCall;
-                if (ua == null || (_state != CallState.Active && _state != CallState.OnHold)) return;
+                if (ua == null || (_state != CallState.Active && _state != CallState.OnHold)) return true;
 
                 from        = _state;
                 goingOnHold = desired ?? !IsOnHold;
@@ -765,7 +846,7 @@ namespace OrbitalSIP.Services
                 // Already where the caller wants it. Checked inside the lock with everything
                 // else, so a redundant request cannot fire a re-INVITE against a state that
                 // another thread is in the middle of changing.
-                if (goingOnHold == IsOnHold) return;
+                if (goingOnHold == IsOnHold) return true;
 
                 to          = goingOnHold ? CallState.OnHold : CallState.Active;
 
@@ -808,17 +889,23 @@ namespace OrbitalSIP.Services
 
                 if (restored) AnnounceState(from);
                 else Log($"Not restoring {from} after the failed hold: the call is already gone.");
-                return;
+                return true;
             }
 
             Log(goingOnHold ? "Call put on hold." : "Call taken off hold.");
             AnnounceState(to);
+            return true;
         }
 
-        public async Task<bool> BlindTransferAsync(string destination)
+        /// <param name="expectedCallId">When given, the REFER goes out only if this is still the current call, checked in the same lock that picks the SIP leg.</param>
+        public async Task<bool> BlindTransferAsync(string destination, string? expectedCallId = null, CancellationToken ct = default)
         {
             SIPUserAgent? ua;
-            lock (_lock) { ua = _activeCall; }
+            lock (_lock)
+            {
+                if (expectedCallId != null && (_state == CallState.Idle || ActiveCallId != expectedCallId)) return false;
+                ua = _activeCall;
+            }
             if (ua == null || State != CallState.Active) return false;
 
             var dest = destination.Contains('@')
@@ -835,7 +922,7 @@ namespace OrbitalSIP.Services
             Log($"Blind transfer to {destUri}.");
             try
             {
-                return await ua.BlindTransfer(destUri, TimeSpan.FromSeconds(5), CancellationToken.None);
+                return await ua.BlindTransfer(destUri, TimeSpan.FromSeconds(5), ct);
             }
             catch (Exception ex)
             {
@@ -1101,6 +1188,7 @@ namespace OrbitalSIP.Services
                 lock (_lock)
                 {
                     _audioEndPoint = endPoint;
+                    _capture       = new GainCaptureControl(endPoint);
                     _mediaSession  = session;
                 }
 
@@ -1139,6 +1227,7 @@ namespace OrbitalSIP.Services
             {
                 if (_state == CallState.Idle) return;
                 _state = CallState.Idle;
+                ActiveCallId = null;
                 _activeCall = null;
                 strandedUas = _pendingUas;
                 _pendingUas = null;
@@ -1160,15 +1249,24 @@ namespace OrbitalSIP.Services
         /// outside the lock — CloseAudio drives NAudio device teardown, which is slow and
         /// can throw, and neither belongs under a lock the SIP callbacks contend on.
         /// </summary>
-        private void CleanupMedia()
+        internal void CleanupMedia()
         {
             GainAudioEndPoint? endPoint;
             VoIPMediaSession?  session;
+            bool wasMuted;
+            // A driver whose Pause/Resume never returns holds _audioGate for good; the call must still reach Idle. After a
+            // bounded wait the cleanup goes on without the gate (the stuck caller only touches the endpoint it already took).
+            var gateTaken = Monitor.TryEnter(_audioGate, 500);
+            if (!gateTaken) Log("Audio gate busy for 500 ms (a device call is stuck): cleaning up without it.");
+            try
+            {
             lock (_lock)
             {
+                wasMuted       = IsMuted;
                 endPoint       = _audioEndPoint;
                 session        = _mediaSession;
                 _audioEndPoint = null;
+                _capture       = null;
                 _mediaSession  = null;
 
                 // Every per-call toggle resets here, not just _audioPaused. IsMuted survived
@@ -1179,8 +1277,13 @@ namespace OrbitalSIP.Services
                 IsMuted        = false;
                 IsOnHold       = false;
             }
+            }
+            finally { if (gateTaken) Monitor.Exit(_audioGate); }
 
             ActiveCallStartedAt = null;
+            ActiveCallDirection = ActiveCallDirectionKind.None;
+            ActiveCallRingingAt = null;
+            if (wasMuted) MuteChanged?.Invoke();
             if (endPoint == null && session == null) return;
 
             Log("Cleaning up media resources.");
@@ -1212,6 +1315,17 @@ namespace OrbitalSIP.Services
         {
             Log($"Call state changed to {s}.");
             CallStateChanged?.Invoke(s);
+        }
+
+        /// <summary>Withdraws the registration on the PBX and gives the REGISTER (Expires: 0) a moment to leave the socket; called on exit before <see cref="Dispose"/>.</summary>
+        public async Task UnregisterAsync(TimeSpan budget)
+        {
+            var reg = _reg;
+            if (reg is null || RegistrationStatus != RegistrationState.Registered) return;
+            Log("Unregistering before exit.");
+            reg.Stop();   // SIPSorcery 10.0.16 sends REGISTER with Expires: 0 (SipUnregisterTests)
+            SetRegistrationStatus(RegistrationState.Unregistered);
+            await Task.Delay(Math.Min((int)budget.TotalMilliseconds, 300)).ConfigureAwait(false);
         }
 
         public void Dispose()

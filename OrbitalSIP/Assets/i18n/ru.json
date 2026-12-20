@@ -232,5 +232,15 @@
   "Tasks": "Задачи",
   "Settings": "Настройки",
   "Back": "Назад",
-  "DialBlockedDuringCall": "Идёт разговор — сначала завершите его"
+  "DialBlockedDuringCall": "Идёт разговор — сначала завершите его",
+  "AboutTitle": "О программе",
+  "AboutVersion": "Версия: {0}",
+  "AboutLinkRunning": "Связь с CRM: работает, порт {0}",
+  "AboutLinkTabs": "Подключено вкладок: {0}",
+  "AboutLinkNotStarted": "Связь с CRM: не запущена",
+  "AboutLinkWaitingCrm": "Связь с CRM: ожидает CRM",
+  "AboutLinkNoOrigin": "Связь с CRM: нет адреса CRM — обратитесь к администратору",
+  "AboutLinkNoFreePort": "Связь с CRM: нет свободного порта — закройте лишнее ПО или смените диапазон LinkPortRange (сейчас {0}–{1})",
+  "AboutLinkDisabled": "Связь с CRM: выключена в настройках приложения",
+  "AboutInsecureWarning": "Адрес сервера задан без шифрования (http://). Пароль и ключи передаются открыто. Свяжитесь с администратором."
 }

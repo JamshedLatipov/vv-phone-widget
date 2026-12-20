@@ -126,6 +126,16 @@ Root: HKLM; Subkey: "Software\Classes\callto\DefaultIcon"; \
 Root: HKLM; Subkey: "Software\Classes\callto\shell\open\command"; \
   ValueType: string; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Flags: createvalueifdoesntexist
 
+; proffi-phone: - our own scheme (the CRM opens this window with it). The key is entirely ours: removed on uninstall.
+Root: HKLM; Subkey: "Software\Classes\proffi-phone"; \
+  ValueType: string; ValueData: "URL:PROFFI Phone Protocol"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "Software\Classes\proffi-phone"; \
+  ValueType: string; ValueName: "URL Protocol"; ValueData: ""
+Root: HKLM; Subkey: "Software\Classes\proffi-phone\DefaultIcon"; \
+  ValueType: string; ValueData: "{app}\{#MyAppExeName},0"
+Root: HKLM; Subkey: "Software\Classes\proffi-phone\shell\open\command"; \
+  ValueType: string; ValueData: """{app}\{#MyAppExeName}"" --open ""%1"""
+
 ; 3. Register the app with its URL capabilities so Windows offers it as an option
 ; for tel:/callto:/sip: links (Settings ▸ Default apps ▸ "Choose defaults by link
 ; type"). ApplicationIcon is what every shipping app sets here and what the

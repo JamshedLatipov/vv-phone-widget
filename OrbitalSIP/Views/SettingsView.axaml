@@ -233,6 +233,19 @@
                     Content="{i18n:I18n CheckForUpdates}" />
           </Grid>
 
+          <!-- Divider -->
+          <Border Height="1" Background="#1A2D42" Margin="0,4,0,4" />
+
+          <!-- About: version and the state of the link to the CRM tabs -->
+          <TextBlock Text="{i18n:I18n AboutTitle}" FontSize="13" FontWeight="SemiBold" Foreground="#C5D3E3" />
+          <TextBlock Name="AboutVersionLabel" FontSize="12" Foreground="#5F7A96" TextWrapping="Wrap" />
+          <TextBlock Name="AboutLinkLabel" FontSize="12" Foreground="#5F7A96" TextWrapping="Wrap" />
+          <TextBlock Name="AboutTabsLabel" FontSize="12" Foreground="#5F7A96" TextWrapping="Wrap" />
+          <Border Name="AboutInsecureBox" IsVisible="False" CornerRadius="8" Padding="10,8"
+                  Background="#2A1417" BorderBrush="#FF6B6B" BorderThickness="1">
+            <TextBlock Name="AboutInsecureText" FontSize="12" Foreground="#FF6B6B" TextWrapping="Wrap" />
+          </Border>
+
         </StackPanel>
       </ScrollViewer>
 

@@ -1,4 +1,4 @@
-using Avalonia.Controls.ApplicationLifetimes;
+﻿using Avalonia.Controls.ApplicationLifetimes;
 using Avalonia.Controls.Primitives;
 using Avalonia.LogicalTree;
 using Avalonia.VisualTree;
@@ -106,6 +106,14 @@ namespace OrbitalSIP
                 Dispatcher.UIThread.InvokeAsync(() => Dispatch(new UiEvent.IncomingCall()));
             sip.CallStateChanged += state =>
                 Dispatcher.UIThread.InvokeAsync(() => OnCallStateChanged(state));
+            // The microphone can also be switched from a CRM tab (a socket thread), so the call panels
+            // are told from the one source of truth. Marshalled to the UI thread.
+            sip.MuteChanged += () => Dispatcher.UIThread.InvokeAsync(() =>
+            {
+                var muted = App.SipService.IsMuted;
+                if (HostContent<Views.ActiveCallView>() is { } panel) panel.SyncMute(muted);
+                else if (HostContent<Views.ActiveCallWidgetView>() is { } mini) mini.SyncMute(muted);
+            });
 
             this.SystemDecorations = SystemDecorations.None;
             this.PointerPressed   += MainWindow_PointerPressed;
@@ -142,6 +150,7 @@ namespace OrbitalSIP
             if (hasCredentials)
             {
                 sip.Start(settings);
+                if (!string.IsNullOrEmpty(sip.CurrentSettings.AccessToken)) BackendAuth.NotifySessionReady();
                 _ = App.StatusService.SetStateAsync("offline", null);
                 App.StatusService.StartPolling();
                 App.NavBadges.Start();
@@ -163,11 +172,46 @@ namespace OrbitalSIP
 
             // Handle tel:/callto:/sip: links opened while the app is already running.
             Program.DialRequested += OnProtocolDialRequested;
+            // OPEN from a second launch (--open, the proffi-phone: scheme): just bring the window forward.
+            Program.OpenRequested += OnOpenRequested;
+
+            // What the CRM link may do on the UI side. A dial never raises the window over the operator's work.
+            App.PhoneLinkUi = new Services.PhoneLink.PhoneLinkUi(
+                dialOnUi: (number, ct) =>
+                {
+                    var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                    if (ct.IsCancellationRequested) return Task.FromResult(false);
+                    var onCancel = ct.Register(() => tcs.TrySetResult(false));
+                    Dispatcher.UIThread.Post(() =>
+                    {
+                        // An exception on the UI thread would end the app in the middle of a call: this one never leaves.
+                        try
+                        {
+                            // The UI thread may get here after the tab's deadline or after the CRM session ended: then nothing starts.
+                            var s = App.SipService.CurrentSettings;
+                            if (ct.IsCancellationRequested || string.IsNullOrEmpty(s.Username) || string.IsNullOrEmpty(s.Password)
+                                || App.SipService.RegistrationStatus != RegistrationState.Registered || App.SipService.State != CallState.Idle)
+                            { tcs.TrySetResult(false); return; }
+                            _ = StartOutgoingCallForLinkAsync(number, tcs);
+                        }
+                        catch (Exception ex) { AppLogger.Log("PhoneLink", $"dial on UI failed ({ex.GetType().Name})"); tcs.TrySetResult(false); }
+                    });
+                    return tcs.Task.ContinueWith(t => { onCancel.Dispose(); return t.Result; }, TaskScheduler.Default);
+                },
+                transfer: TransferForLinkAsync);
 
             // Handle a tel: link that launched the app itself.
             if (!string.IsNullOrEmpty(Program.InitialDialNumber))
                 Dispatcher.UIThread.Post(() => HandleProtocolDial(Program.InitialDialNumber!));
         }
+
+        private void OnOpenRequested() => Dispatcher.UIThread.Post(() =>
+        {
+            // ShowFromTray also brings back the child windows HideToTray hid; a bare Show() left them hidden.
+            if (!IsVisible) ShowFromTray();
+            if (WindowState == WindowState.Minimized) WindowState = WindowState.Normal;
+            Activate();
+        });
 
         private void OnProtocolDialRequested(string number) =>
             Dispatcher.UIThread.Post(() => HandleProtocolDial(number));
@@ -196,7 +240,9 @@ namespace OrbitalSIP
 
         protected override void OnClosed(System.EventArgs e)
         {
+            App.PhoneLinkUi = null;
             Program.DialRequested -= OnProtocolDialRequested;
+            Program.OpenRequested -= OnOpenRequested;
             HttpErrorNotifier.ErrorOccurred -= OnHttpErrorOccurred;
             BackendAuth.SessionExpired -= OnSessionExpired;
             _httpErrorHideTimer.Stop();
@@ -656,7 +702,20 @@ namespace OrbitalSIP
         }
 
         // ── Outgoing call ─────────────────────────────────────────────
+        /// <summary>The CRM dial: completes <paramref name="accepted"/> with whether the SIP layer took the call to start; never throws.</summary>
+        private async Task StartOutgoingCallForLinkAsync(string number, TaskCompletionSource<bool> accepted)
+        {
+            try { await StartOutgoingCallCoreAsync(number, ok => accepted.TrySetResult(ok)); }
+            catch (Exception ex) { AppLogger.Log("PhoneLink", $"dial failed ({ex.GetType().Name})"); accepted.TrySetResult(false); }
+        }
+
         private async void StartOutgoingCall(string number)
+        {
+            try { await StartOutgoingCallCoreAsync(number, null); }
+            catch (Exception ex) { AppLogger.Log("MainWindow", $"StartOutgoingCall threw: {ex.GetType().Name}: {ex.Message}"); }
+        }
+
+        private async Task StartOutgoingCallCoreAsync(string number, Action<bool>? onAccepted)
         {
             // HandleProtocolDial has always checked this; the dial pad never did. Holding
             // Enter in the number box autorepeats KeyDown, and every repeat rebuilt the call
@@ -666,6 +725,7 @@ namespace OrbitalSIP
             if (App.SipService.State != CallState.Idle)
             {
                 AppLogger.Log("MainWindow", $"Ignoring an outgoing call request while State={App.SipService.State}.");
+                onAccepted?.Invoke(false);
                 return;
             }
 
@@ -682,7 +742,7 @@ namespace OrbitalSIP
             // conversation. The name is what is left depending on the order, and it is worth
             // a line to keep: raising the event here rather than off CallStateChanged is what
             // puts the screen up without waiting for the network.
-            var call = App.SipService.CallAsync(number);
+            var call = App.SipService.CallAsync(number, onAccepted);
             Dispatch(new UiEvent.CallStarted());
             await call;
         }
@@ -828,6 +888,27 @@ namespace OrbitalSIP
         /// exists for button clicks: a softphone that dies mid-call because a transfer
         /// threw is a worse outcome than any transfer failure.
         /// </summary>
+        /// <summary>The same routing as <see cref="RouteTransferAsync"/>, but the outcome goes back to the CRM tab instead of a toast.</summary>
+        private async Task<bool?> TransferForLinkAsync(string callId, TransferRequest request, CancellationToken ct)
+        {
+            // The end of this call cancels the work only until the transfer POST is out (see LinkTransfer): a successful
+            // transfer ends the operator's own call, and its BYE may arrive before the HTTP answer.
+            var sip = App.SipService;
+            using var bye = new CancellationTokenSource();
+            void OnState(CallState st) { if (st == CallState.Idle || sip.ActiveCallId != callId) { try { bye.Cancel(); } catch (ObjectDisposedException) { } } }
+            sip.CallStateChanged += OnState;
+            try
+            {
+                return await Services.PhoneLink.LinkTransfer.RunAsync(
+                    request.Kind,
+                    (beforePost, onSent) => _transferService.TransferAsync(request.Kind, request.Value, request.CallerNumber, ct, beforePost, onSent),
+                    async () => await sip.BlindTransferAsync(request.Value, callId, ct) ? true : (sip.ActiveCallId == callId ? false : (bool?)null),
+                    () => sip.ActiveCallId == callId,
+                    bye.Token).ConfigureAwait(true);
+            }
+            finally { sip.CallStateChanged -= OnState; }
+        }
+
         private async Task RouteTransferAsync(TransferRequest request)
         {
             // Cancelled from OnCallStateChanged the moment this call goes Idle, so a

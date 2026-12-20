@@ -52,6 +52,9 @@ namespace OrbitalSIP.Views
 
         public void SetStatus(bool isOnHold)
         {
+            // A hold taken or released from elsewhere (a CRM tab, a hotkey, the service itself) must reach the button too:
+            // a stale _onHold made the next click repeat the old hold instead of resuming.
+            if (HoldSync.Decide(_onHold, isOnHold) is { } next) { _onHold = next; UpdateHoldUI(); }
             var statusText = this.FindControl<TextBlock>("StatusText");
             if (statusText != null) statusText.Text = isOnHold ? Services.I18nService.Instance.Get("OnHold") : Services.I18nService.Instance.Get("ActiveCall");
         }
@@ -117,6 +120,14 @@ namespace OrbitalSIP.Views
 
             var hangup = this.FindControl<Button>("HangupBtn");
             if (hangup != null) hangup.Click += (_, __) => OnHangup?.Invoke(this, EventArgs.Empty);
+        }
+
+        /// <summary>Repaints the microphone button when the service state changed behind the panel's back (a CRM tab muted the line). Does NOT raise <see cref="OnMuteToggled"/>: that would loop back into SetMuted.</summary>
+        public void SyncMute(bool muted)
+        {
+            if (MuteSync.Decide(_muted, muted) is not { } next) return;
+            _muted = next;
+            UpdateMuteUI();
         }
 
         private void ToggleMute()

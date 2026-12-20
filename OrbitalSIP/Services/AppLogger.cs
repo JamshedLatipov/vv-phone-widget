@@ -30,5 +30,8 @@ namespace OrbitalSIP.Services
 
         /// <summary>Drains the queue to disk. Call on shutdown so the tail of the log survives.</summary>
         public static void Shutdown() => _writer.Dispose();
+
+        /// <summary>Same, but the drain thread is waited for at most <paramref name="join"/>: part of the exit's common deadline.</summary>
+        public static void Shutdown(TimeSpan join) => _writer.Dispose(join);
     }
 }

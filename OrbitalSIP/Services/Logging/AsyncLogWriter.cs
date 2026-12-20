@@ -112,14 +112,17 @@ namespace OrbitalSIP.Services.Logging
             }
         }
 
-        public void Dispose()
+        public void Dispose() => Dispose(TimeSpan.FromSeconds(5));
+
+        /// <summary>Stops the writer; the drain thread is given at most <paramref name="join"/> to finish.</summary>
+        public void Dispose(TimeSpan join)
         {
             if (_disposed) return;
             _disposed = true;
 
             _shutdown.Cancel();
             try { _pending.Release(); } catch (SemaphoreFullException) { }
-            _thread.Join(TimeSpan.FromSeconds(5));
+            _thread.Join(join);
 
             DrainOnce();   // in case the thread died on us, the queued lines still land on disk
 

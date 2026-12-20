@@ -24,6 +24,10 @@
        call_end.mp3 / call_fail.mp3 in public/sounds and they will be
        copied to sounds/ next to the executable automatically. -->
   <ItemGroup>
+    <InternalsVisibleTo Include="OrbitalSIP.Tests" />
+  </ItemGroup>
+
+  <ItemGroup>
     <Content Include="..\public\sounds\*.mp3">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
       <Link>sounds\%(Filename)%(Extension)</Link>

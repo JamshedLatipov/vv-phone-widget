@@ -157,7 +157,9 @@ namespace OrbitalSIP.Services
             TransferTargetKind kind,
             string target,
             string callerNumber,
-            CancellationToken cancellationToken = default)
+            CancellationToken cancellationToken = default,
+            CancellationToken cancelBeforePost = default,
+            Action? onRequestSent = null)
         {
             // One budget for the whole sequence, not one per request: two
             // independent RequestTimeout windows back to back could leave a
@@ -192,13 +194,16 @@ namespace OrbitalSIP.Services
                 backendUrl = trimmedUrl;
                 accessToken = settings.AccessToken;
 
-                var resolvedChannelId = await ResolveChannelIdAsync(backendUrl, accessToken, callerNumber, ct);
+                // cancelBeforePost (the CRM link: "the call ended") stops only the read-only lookup. Once the POST is out the
+                // transfer may be done, and the answer is read to the end.
+                using var lookupCts = CancellationTokenSource.CreateLinkedTokenSource(ct, cancelBeforePost);
+                var resolvedChannelId = await ResolveChannelIdAsync(backendUrl, accessToken, callerNumber, lookupCts.Token);
                 if (string.IsNullOrWhiteSpace(resolvedChannelId))
                     return new TransferResult(TransferOutcome.ChannelUnresolved, null);
 
                 channelId = resolvedChannelId;
             }
-            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested || cancelBeforePost.IsCancellationRequested)
             {
                 // The caller pulled the plug (e.g. the panel closed) — propagate
                 // so the awaiting code sees a real cancellation, not a fabricated result.
@@ -243,6 +248,7 @@ namespace OrbitalSIP.Services
                     type = "blind",
                 });
 
+                onRequestSent?.Invoke();
                 using var response = await _httpClient.SendAsync(request, ct);
                 var body = await response.Content.ReadAsStringAsync(ct);
 
